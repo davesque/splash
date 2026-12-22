@@ -424,7 +424,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                               .memoryGovernor = governor.snapshot(),
                               .thermalState = queryThermalState(),
                               .loopMaxTickMilliseconds = transport.maxTickMilliseconds(),
-                              .streamedExperts = target->expertStoreStats()});
+                              .streamedExperts = target->expertStoreStats(),
+                              .maximumBatchWidth = lanes});
   });
   backend.beginServing();
   transport.setControlHandler([&] { return control.run(resources.memoryPressure()); });

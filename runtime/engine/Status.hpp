@@ -76,6 +76,8 @@ struct StatusSample final {
   std::optional<KvSpill> kvSpill;
   // Damage the persistent cache's files showed (disk.damage).
   model::SlotFileDamage cacheDamage{};
+  // Batch width reported when no resource plan is attached (resident targets).
+  uint32_t maximumBatchWidth = 1;
 };
 
 // Single source for /status and native protocol status events.

@@ -437,17 +437,8 @@ void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers 
 
 void DFlashDraft::addMaskRows(metal::CommandGraph &graph, metal::MetalBuffer rows, uint32_t lanes) const {
   if (!weights_.maskEmbedding) return;
-  if (weights_.layout.queryRows == SPLASH_DRAFT_QUERY_ROWS) {
-    ops::Embedding::addDraftMaskRows(graph, weights_.maskEmbedding, std::move(rows), weights_.layout.hiddenSize,
-                                     lanes);
-    return;
-  }
-  const uint32_t width = weights_.layout.hiddenSize;
-  const uint32_t queryRows = weights_.layout.queryRows;
-  for (uint32_t lane = 0; lane < lanes; ++lane)
-    for (uint32_t r = 1; r < queryRows; ++r)
-      ops::RowCopy::add(graph, weights_.maskEmbedding, {0u, width, 0u}, rows, {lane * queryRows + r, width, 0u}, 1u,
-                        width);
+  ops::Embedding::addDraftMaskRows(graph, weights_.maskEmbedding, std::move(rows), weights_.layout.hiddenSize, lanes,
+                                   weights_.layout.queryRows);
 }
 
 void DFlashDraft::addContextCommit(

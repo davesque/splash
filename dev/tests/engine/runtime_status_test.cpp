@@ -561,11 +561,13 @@ void testFixedMemoryStatus() {
   sample.metalMemory.allocatedBytes = kGiB;
   sample.engine.cancelled = 3;
   sample.metrics.prefillInputTokens = 4097;
+  sample.maximumBatchWidth = 4;
   const auto status = runtimeStatusJson(sample);
   require(status.find("\"ready\":true") != std::string::npos && status.find("\"cancelled\":3") != std::string::npos &&
               status.find("\"prefill_input_tokens\":4097") != std::string::npos &&
+              status.find("\"b4\":0") != std::string::npos &&
               status.find("\"memory_plan\"") == std::string::npos,
-          "fixed-size target did not report real request counters and readiness");
+          "fixed-size target did not report real request counters, batch width, and readiness");
   sample.metalMemory.allocatedBytes++;
   require(runtimeStatusJson(sample).find("\"ready\":false") != std::string::npos,
           "fixed-size target exceeded its memory budget");

@@ -396,18 +396,22 @@ uint64_t NemoChonk::minimumExpertMemoryBytes() noexcept { return LatentExpertSto
 
 uint64_t NemoChonk::totalExpertMemoryBytes() noexcept { return LatentExpertStore::totalBytes(expertLayers); }
 
+uint64_t longContextScratchBytes(uint32_t context) {
+  const uint64_t scoresBytes = uint64_t{64} * context * 4;
+  // HybridText falls back to a standalone scores_ allocation when scores_ cannot
+  // fit past the sparse attention views inside expertHidden_ (~150 MiB at 4096 rows).
+  return scoresBytes > (150ULL << 20) ? scoresBytes : 0ULL;
+}
+
 uint64_t NemoChonk::nonExpertBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk, bool externalDraft,
                                    bool vision) {
   if (!lanes || lanes > maximumLanes)
     throw std::invalid_argument("invalid NemoChonk lane count");
   const uint64_t base = (quantizeTrunk ? (6272ULL << 20) : (11520ULL << 20)) + (vision ? (1408ULL << 20) : 0ULL);
-  const uint64_t scoresBytes = uint64_t{64} * context * 4;
-  // HybridText falls back to a standalone scores_ allocation when scores_ cannot
-  // fit past the sparse attention views inside expertHidden_ (~150 MiB at 4096 rows).
-  const uint64_t longContextScratch = scoresBytes > (150ULL << 20) ? scoresBytes : 0ULL;
   const uint64_t extraLanes = uint64_t{lanes - 1} * (224ULL << 20);
   const uint64_t draftExtra = externalDraft ? ((1280ULL << 20) + uint64_t{lanes} * (64ULL << 20)) : 0;
-  return base + longContextScratch + extraLanes + draftExtra + uint64_t{poolPageCount(context, lanes)} * pageBytes();
+  return base + longContextScratchBytes(context) + extraLanes + draftExtra +
+         uint64_t{poolPageCount(context, lanes)} * pageBytes();
 }
 
 uint64_t NemoChonk::requiredBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk, uint64_t expertMemoryBytes,
@@ -420,7 +424,8 @@ uint64_t NemoChonk::requiredBytes(uint32_t context, uint32_t lanes, bool quantiz
   const uint64_t base = (quantizeTrunk ? (58ULL << 30) : (62ULL << 30)) + (vision ? (1408ULL << 20) : 0ULL);
   const uint64_t extraLanes = uint64_t{lanes - 1} * (224ULL << 20);
   const uint64_t draftExtra = externalDraft ? ((1280ULL << 20) + uint64_t{lanes} * (64ULL << 20)) : 0;
-  return base + extraLanes + draftExtra + uint64_t{poolPageCount(context, lanes)} * pageBytes();
+  return base + longContextScratchBytes(context) + extraLanes + draftExtra +
+         uint64_t{poolPageCount(context, lanes)} * pageBytes();
 }
 
 struct NemoChonk::Impl final {

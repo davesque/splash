@@ -14,7 +14,6 @@ namespace splash::model {
 namespace {
 
 constexpr uint32_t kRows = 4096;
-constexpr uint32_t kStreamedRows = 4096;
 constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEndThink = 35;
 constexpr uint32_t kText = NemoChonk::firstTextToken;
 
@@ -444,7 +443,7 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
                                  NemoExpertStreaming expertStreaming,
                                  std::optional<std::filesystem::path> draftDirectory)
     : lanes_(lanes),
-      commandRows_(std::clamp(context, 32u, expertStreaming.memoryBytes ? kStreamedRows : kRows)),
+      commandRows_(std::clamp(context, 32u, kRows)),
       pages_(NemoChonk::poolPageCount(context, lanes)),
       maxCachedStates_(std::max<uint32_t>(8u, lanes * 2u)),
       liveStates_(std::make_shared<std::atomic<uint32_t>>(0)),

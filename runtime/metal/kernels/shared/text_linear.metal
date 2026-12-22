@@ -440,4 +440,3 @@ kernel void name(device const bfloat *x [[buffer(0)]], device const bfloat *weig
                  uint sg [[simdgroup_index_in_threadgroup]]) { text_project(x, weight, y, p, g, lane, sg); }
 TEXT_PROJECT(text_project_bf16, bfloat)
 TEXT_PROJECT(text_project_f32, float)
-

@@ -823,4 +823,3 @@ kernel void gather_bf16_rows(device const bfloat *src [[buffer(0)]], device cons
   const uint quads = width / 8u;
   for (uint q = tid; q < quads; q += 256u) dst4[q] = src4[q];
 }
-

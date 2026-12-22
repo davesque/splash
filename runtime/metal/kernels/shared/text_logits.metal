@@ -390,4 +390,3 @@ kernel void prediction_argmax_pairs(device const float *values [[buffer(0)]], de
     out[row] = idx;
   }
 }
-

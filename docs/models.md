@@ -217,8 +217,8 @@ full-precision LM head rows (with
 prompt-lookup copy drafting up to seven tokens via `LookupIndex` on strong
 matches, and direct batched target decode at four or more active lanes); target
 verification retains the recurrent state of the accepted prefix (with lossless
-rejection sampling when `temperature > 0`). Grammar constraints, penalties
-and image prompts use target-only decoding.
+rejection sampling when `temperature > 0`). Grammar constraints and sampled
+penalties use target-only decoding.
 
 The server uses Tekken v15 for chat and tool history. Direct answers and
 greedy decoding are the defaults. Set `reasoning_effort` to `low`, `high`
