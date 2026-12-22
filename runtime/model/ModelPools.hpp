@@ -36,9 +36,10 @@ template <class ReleaseOne> uint64_t releaseUnits(uint64_t bytes, ReleaseOne rel
 // of them in one compaction per size when the bytes asked reach them
 // (releaseToFloor), and the next one of the size with the least above its
 // floor coming back (growTowardCap). Released while idle, it holds nothing.
-class ExpertStorePool final : public ElasticPool {
+template <class Store>
+class ExpertStorePoolOf final : public ElasticPool {
 public:
-  explicit ExpertStorePool(ExpertStore &store) noexcept : store_(store) {}
+  explicit ExpertStorePoolOf(Store &store) noexcept : store_(store) {}
 
   [[nodiscard]] PoolState state() const override {
     const ExpertStoreStats stats = store_.stats();
@@ -60,8 +61,10 @@ public:
   }
 
 private:
-  ExpertStore &store_;
+  Store &store_;
 };
+
+using ExpertStorePool = ExpertStorePoolOf<ExpertStore>;
 
 // The hot block cache of spilled K/V. The floors of the lanes that decode
 // over Index pages are its floor; a unit is an extent, given back above the

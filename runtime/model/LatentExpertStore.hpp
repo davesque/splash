@@ -8,7 +8,6 @@
 
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/LatentExperts.h"
-#include "model/ElasticPool.hpp"
 #include "model/ExpertChunkLayout.hpp"
 #include "model/ExpertStoreStats.hpp"
 #include "model/SsdReaders.hpp"
@@ -101,40 +100,6 @@ public:
 private:
   struct Impl;
   std::shared_ptr<Impl> impl_;
-};
-
-// ElasticPool adapter connecting LatentExpertStore to MemoryGovernor/MemoryLedger.
-class LatentExpertStorePool final : public ElasticPool {
-public:
-  explicit LatentExpertStorePool(LatentExpertStore &store) noexcept : store_(store) {}
-
-  [[nodiscard]] PoolState state() const override {
-    const ExpertStoreStats s = store_.stats();
-    return {.name = "experts",
-            .floorBytes = s.liveBytes ? s.floorBytes : 0,
-            .currentBytes = s.liveBytes,
-            .capBytes = s.capBytes,
-            .releaseUnitBytes = s.releaseUnitBytes,
-            .releaseUnits = s.releaseUnits,
-            .growUnitBytes = s.growUnitBytes};
-  }
-  uint64_t release(uint64_t bytes) override {
-    const ExpertStoreStats s = store_.stats();
-    if (s.liveBytes && bytes >= s.liveBytes - s.floorBytes) return store_.releaseToFloor();
-    uint64_t freed = 0;
-    while (freed < bytes) {
-      const uint64_t unit = store_.releaseAboveFloor();
-      if (!unit) break;
-      freed += unit;
-    }
-    return freed;
-  }
-  metal::AllocationResult grow(const metal::AllocationAdmission &admit) override {
-    return store_.growTowardCap(admit);
-  }
-
-private:
-  LatentExpertStore &store_;
 };
 
 } // namespace splash::model

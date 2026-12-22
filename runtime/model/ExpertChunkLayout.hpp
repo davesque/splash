@@ -90,9 +90,10 @@ struct ExpertSlotGroup final {
   return group;
 }
 
-[[nodiscard]] inline std::invalid_argument tooManyExpertChunks(uint32_t slots) {
+[[nodiscard]] inline std::invalid_argument tooManyExpertChunks(uint32_t slots,
+                                                               uint32_t maxChunks = MOE_EXPERT_MAX_CHUNKS) {
   return std::invalid_argument("a size of " + std::to_string(slots) + " expert slots takes more than " +
-                               std::to_string(MOE_EXPERT_MAX_CHUNKS) + " of the device's largest buffers");
+                               std::to_string(maxChunks) + " of the device's largest buffers");
 }
 
 } // namespace detail
@@ -107,14 +108,15 @@ struct ExpertSlotGroup final {
 // chunks after it that hold the rest of the floor hold it too (floorChunks).
 // An elastic chunk holds a multiple of those slots of about `elasticBytes`
 // (kExpertElasticChunkBytes), or more where the slots above the floor would
-// take more than MOE_EXPERT_MAX_CHUNKS - 1 of them, at most what a buffer of
+// take more than maxChunks - 1 of them, at most what a buffer of
 // `largest` bytes holds, and at most the slots above the floor chunk. Throws
 // std::invalid_argument when chunks of at most `largest` bytes would take
-// more than MOE_EXPERT_MAX_CHUNKS of them.
+// more than maxChunks of them.
 [[nodiscard]] inline ExpertChunkLayout streamedExpertChunkLayout(const ExpertSlotPlanes &planes, uint32_t slots,
                                                                  uint32_t floor, uint32_t minimum,
                                                                  uint64_t largest, uint64_t elasticBytes,
-                                                                 double floorShare) {
+                                                                 double floorShare,
+                                                                 uint32_t maxChunks = MOE_EXPERT_MAX_CHUNKS) {
   if (!slots || minimum > slots) throw std::invalid_argument("invalid streamed expert size");
   const detail::ExpertSlotGroup group = detail::expertSlotGroup(planes);
   const auto alignUp = [&](uint64_t value) { return (value + group.slots - 1) / group.slots * group.slots; };
@@ -124,11 +126,11 @@ struct ExpertSlotGroup final {
   const uint64_t asked = floor ? floor : static_cast<uint64_t>(floorShare * slots);
   const uint64_t kept = std::min<uint64_t>(std::max(asked >= slots ? slots : alignDown(asked), least), slots);
   const uint64_t floorSlots = std::min(kept, largestSlots);
-  if (!floorSlots) throw detail::tooManyExpertChunks(slots);
+  if (!floorSlots) throw detail::tooManyExpertChunks(slots, maxChunks);
   if (floorSlots == slots) return {slots, slots, slots, 1, 1};
-  const uint64_t fewest = alignUp((slots - floorSlots + MOE_EXPERT_MAX_CHUNKS - 2) / (MOE_EXPERT_MAX_CHUNKS - 1));
+  const uint64_t fewest = alignUp((slots - floorSlots + maxChunks - 2) / (maxChunks - 1));
   const uint64_t chunkSlots = std::min(std::max(fewest, elasticBytes / group.bytes * group.slots), largestSlots);
-  if (chunkSlots < fewest) throw detail::tooManyExpertChunks(slots);
+  if (chunkSlots < fewest) throw detail::tooManyExpertChunks(slots, maxChunks);
   const uint64_t rest = slots - floorSlots, elastic = std::min(chunkSlots, rest);
   return {slots, static_cast<uint32_t>(floorSlots), static_cast<uint32_t>(elastic),
           static_cast<uint32_t>(1 + (rest + elastic - 1) / elastic),

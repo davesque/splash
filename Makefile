@@ -366,6 +366,8 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/DFlashDraft.cpp \
 	runtime/model/ResidentDecoder.cpp \
 	runtime/model/LatentExpertStore.cpp \
+	runtime/model/NemoChonkGguf.cpp \
+	runtime/model/NemoChonkSafetensors.cpp \
 	runtime/model/ModelFactory.cpp \
 	runtime/model/LoraAdapter.cpp \
 	runtime/model/ModelSizing.cpp \
