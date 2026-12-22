@@ -977,7 +977,8 @@ kernel void sparse_token_scores_prefill(device bfloat *queries [[buffer(0)]],
                                         uint2 group [[threadgroup_position_in_grid]],
                                         uint tid [[thread_index_in_threadgroup]]) {
   threadgroup SparseScorePrefillTile tile;
-  const uint row0 = min(group.y * 16, p.rows - 16);
+  const uint own_start = group.y * 16;
+  const uint row0 = min(own_start, p.rows - 16);
   const uint key0 = group.x * 64;
   const uint end = p.first_position + row0 + 16;
   if (key0 >= end) return;
@@ -1031,7 +1032,7 @@ kernel void sparse_token_scores_prefill(device bfloat *queries [[buffer(0)]],
 
   for (uint i = tid; i < 16 * 64; i += 128) {
     const uint r = i / 64, k_local = i % 64;
-    if (key0 + k_local >= end) continue;
+    if (row0 + r < own_start || key0 + k_local >= end) continue;
     float sum = 0.0f;
 #pragma unroll
     for (uint h = 0; h < SPARSE_INDEX_HEADS; ++h)

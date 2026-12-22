@@ -192,8 +192,8 @@ its own recurrent state while sharing batched weight passes and the in-memory
 KV page pool. Additional requests queue. Hybrid in-memory prefix caching
 snapshots the recurrent GDP states, target/predictor KV pages and last readout
 at shared system-prompt and turn boundaries so follow-up turns and shared
-prompts skip re-prefilling matched prefixes. There is no SSD spill, external
-draft or LoRA adapter for this target.
+prompts skip re-prefilling matched prefixes. There is no SSD KV spill or LoRA
+adapter for this target.
 
 The target alternates gated delta products and sparse multi-query attention.
 After the first 2,048 positions each query selects up to 2,048 keys from
@@ -212,7 +212,9 @@ during prefill), fitting Nano on 64 GiB Macs (~39 GiB Metal memory at
 `--expert-memory 28G --weights auto`). On Macs whose budget holds the full
 checkpoint, `auto` keeps all experts resident. For unconstrained text
 generation (both greedy and sampled) the built-in predictor adapts its proposal
-depth up to three tokens using a draft-only Q4 shadow copy of the LM head (with
+depth up to three tokens using a 2-bit proxy draft head (32,768 base tokens
+plus a 512-token dynamic context ring) rescored exactly against the top-64
+full-precision LM head rows (with
 prompt-lookup copy drafting up to seven tokens via `LookupIndex` on strong
 matches, and direct batched target decode at four or more active lanes); target
 verification retains the recurrent state of the accepted prefix (with lossless

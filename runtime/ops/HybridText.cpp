@@ -827,54 +827,6 @@ void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const 
   norm(w.outputNorm, prediction);
 }
 
-void HybridText::propose(CommandGraph &graph, const DraftHeadMatrix &head, const MetalBuffer &id, uint32_t allowMask,
-                         float invTemperature, uint64_t seed, const MetalBuffer &draftLogits) const {
-  requireBytes(id, 4, "proposal token");
-  requireBytes(head.codes, uint64_t{head.outputs} * (head.inputs / 2), "draft head codes");
-  requireBytes(head.scales, uint64_t{head.outputs} * (head.inputs / 32) * 2, "draft head scales");
-  const bool writeLogits = static_cast<bool>(draftLogits);
-  if (writeLogits) requireBytes(draftLogits, uint64_t{head.outputs} * 4, "draft logits");
-  const uint32_t groups = (head.outputs + 63) / 64;
-  const uint64_t bytes = uint64_t{groups} * 4;
-  requireBytes(streams, bytes * 2, "proposal argmax scratch");
-  auto values = backend_.view(streams, 0, bytes);
-  auto indices = backend_.view(streams, bytes, bytes);
-  const TextArgmaxParams p{head.inputs,
-                           head.outputs,
-                           1u,
-                           allowMask,
-                           invTemperature,
-                           static_cast<uint32_t>(seed & 0xffffffffULL),
-                           static_cast<uint32_t>(seed >> 32),
-                           writeLogits ? 1u : 0u,
-                           {}};
-  graph.add("text_project_q4_argmax",
-            {prediction, head.codes, head.scales, values, indices, writeLogits ? draftLogits : values}, p,
-            {groups, 1, 1});
-  graph.add("prediction_argmax_pairs", {values, indices, id}, TextArgmaxReduceParams{groups, 1u}, {1, 1, 1});
-}
-
-void HybridText::proposeBatch(CommandGraph &graph, const DraftHeadMatrix &head, const MetalBuffer &idsOut,
-                              const MetalBuffer &rowParams, uint32_t rows, const MetalBuffer &draftLogits) const {
-  if (!rows || rows > 8) throw std::invalid_argument("invalid proposal batch size");
-  requireBytes(idsOut, uint64_t{rows} * 4, "proposal tokens");
-  requireBytes(rowParams, uint64_t{rows} * sizeof(TextDraftRowParams), "proposal row params");
-  requireBytes(head.codes, uint64_t{head.outputs} * (head.inputs / 2), "draft head codes");
-  requireBytes(head.scales, uint64_t{head.outputs} * (head.inputs / 32) * 2, "draft head scales");
-  const bool writeLogits = static_cast<bool>(draftLogits);
-  if (writeLogits) requireBytes(draftLogits, uint64_t{rows} * head.outputs * 4, "batch draft logits");
-  const uint32_t groups = (head.outputs + 63) / 64;
-  const uint64_t bytes = uint64_t{rows} * groups * 4;
-  requireBytes(streams, bytes * 2, "proposal batch argmax scratch");
-  auto values = backend_.view(streams, 0, bytes);
-  auto indices = backend_.view(streams, bytes, bytes);
-  const TextArgmaxParams p{head.inputs, head.outputs, rows, 0u, 0.0f, 0u, 0u, writeLogits ? 1u : 0u, {}};
-  graph.add("text_project_q4_argmax_batch",
-            {prediction, head.codes, head.scales, values, indices, writeLogits ? draftLogits : values, rowParams}, p,
-            {groups, 1, 1});
-  graph.add("prediction_argmax_pairs", {values, indices, idsOut}, TextArgmaxReduceParams{groups, rows}, {1, rows, 1});
-}
-
 void HybridText::packProxyRows(CommandGraph &graph, const TextMatrix &head, const ProxyDraftHead &proxy,
                                const MetalBuffer &pairs, uint32_t count, bool sequential, uint32_t baseRow) const {
   if (!count || head.inputs != WIDE_WIDTH || !proxy.capacityRows || proxy.capacityRows % TEXT_PROXY_TILE_ROWS != 0)

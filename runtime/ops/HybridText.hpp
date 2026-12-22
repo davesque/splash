@@ -29,11 +29,6 @@ struct TextMatrix final {
   [[nodiscard]] bool isQ8() const noexcept { return static_cast<bool>(scales); }
 };
 
-struct DraftHeadMatrix final {
-  metal::MetalBuffer codes, scales;
-  uint32_t outputs, inputs;
-};
-
 struct ProxyDraftHead final {
   metal::MetalBuffer codes, scales, dv2v;
   uint32_t capacityRows = 0;
@@ -151,12 +146,6 @@ public:
   void predict(metal::CommandGraph &graph, const PredictionWeights &weights, const SparseHistory &cache,
                const metal::MetalBuffer &ids, const TextMatrix &embedding, const metal::MetalBuffer &hidden,
                std::span<const AttentionLane> lanes, bool cacheOnly) const;
-  void propose(metal::CommandGraph &graph, const DraftHeadMatrix &head, const metal::MetalBuffer &id,
-               uint32_t allowMask = TEXT_ALLOW_ALL, float invTemperature = 0.0f, uint64_t seed = 0,
-               const metal::MetalBuffer &draftLogits = {}) const;
-  void proposeBatch(metal::CommandGraph &graph, const DraftHeadMatrix &head, const metal::MetalBuffer &idsOut,
-                    const metal::MetalBuffer &rowParams, uint32_t rows,
-                    const metal::MetalBuffer &draftLogits = {}) const;
   void packProxyRows(metal::CommandGraph &graph, const TextMatrix &head, const ProxyDraftHead &proxy,
                      const metal::MetalBuffer &pairs, uint32_t count, bool sequential = false,
                      uint32_t baseRow = 0) const;
