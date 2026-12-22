@@ -474,7 +474,7 @@ struct NemoChonk::Impl final {
   MetalBuffer draftRowParams, packVerifyMeta, packCacheMeta, gatherIndices;
   MetalBuffer mtpCacheTokens, mtpCacheHidden;
   MetalBuffer batchGreedyIds, verifyRowMasks, batchLogits;
-  MetalBuffer filterRowParams, filterSummaries, filterTgSums, filterCandidates;
+  MetalBuffer filterRowParams, filterSummaries, filterCandidates;
 
   // Built-in 2-bit proxy draft head + 512-token dynamic context ring.
   ops::ProxyDraftHead proxyHead;
@@ -858,7 +858,6 @@ struct NemoChonk::Impl final {
     }
     filterRowParams = shared(backend, uint64_t{maxVerifyTotal} * sizeof(TextLogitsFilterRow), "verify filter rows");
     filterSummaries = shared(backend, uint64_t{maxVerifyTotal} * sizeof(TextLogitsSummary), "verify filter summaries");
-    filterTgSums = shared(backend, uint64_t{maxVerifyTotal} * TEXT_FILTER_GROUPS * 4, "verify filter sums");
     filterCandidates =
         shared(backend, uint64_t{maxVerifyTotal} * TEXT_MAX_CANDIDATES * sizeof(TextCandidate), "verify filter cands");
 
@@ -1196,12 +1195,9 @@ struct NemoChonk::Impl final {
           predLanes.push_back({p, 1u, L.used - 1 + j, L.pages});
           const uint32_t draftMask = item.options.allowMask ? item.options.allowMask : TEXT_ALLOW_ALL;
           const uint64_t seed = item.options.seed + uint64_t{j} * 0x9e3779b97f4a7c15ULL;
-          rowParamBase[j * numLanes + p] = TextDraftRowParams{draftMask,
-                                                              item.options.invTemperature,
-                                                              static_cast<uint32_t>(seed & 0xffffffffULL),
-                                                              static_cast<uint32_t>(seed >> 32),
-                                                              0u,
-                                                              {0u, 0u, 0u}};
+          rowParamBase[j * numLanes + p] =
+              TextDraftRowParams{draftMask, item.options.invTemperature, static_cast<uint32_t>(seed & 0xffffffffULL),
+                                 static_cast<uint32_t>(seed >> 32)};
         }
         const uint32_t activeP = static_cast<uint32_t>(predLanes.size());
         auto inIds = backend.view(draftIds, uint64_t{j} * P * 4, uint64_t{activeP} * 4);
@@ -1438,15 +1434,15 @@ struct NemoChonk::Impl final {
           for (uint32_t r = 0; r < L.verifyCount; ++r) {
             maskPtr[L.verifyOffset + r] = mask;
             fPtr[L.verifyOffset + r] =
-                laneGpuFilter ? TextLogitsFilterRow{mask, item.options.invTemperature, item.options.filterCutoffOffset, 1u}
-                              : TextLogitsFilterRow{TEXT_ALLOW_ALL, 0.0f, 0.0f, 0u};
+                laneGpuFilter ? TextLogitsFilterRow{mask, item.options.filterCutoffOffset, 1u, 0u}
+                              : TextLogitsFilterRow{TEXT_ALLOW_ALL, 0.0f, 0u, 0u};
           }
         }
         if (anyGpuArgmax)
           text.logitsArgmax(graph, batchLogits, verifyRowMasks, batchGreedyIds, totalVerifyRows, vocabulary);
         if (anyGpuFilter)
-          text.filterLogits(graph, batchLogits, filterRowParams, filterSummaries, filterTgSums, filterCandidates,
-                            totalVerifyRows, vocabulary);
+          text.filterLogits(graph, batchLogits, filterRowParams, filterSummaries, filterCandidates, totalVerifyRows,
+                            vocabulary);
       }
     }
 
@@ -1659,12 +1655,9 @@ std::optional<NemoFilteredLogits> NemoChonk::verifiedFiltered(uint32_t index, ui
   if (index > L.pending || !L.hasFiltered) return std::nullopt;
   const uint32_t row = L.verifyOffset + index;
   const auto &s = static_cast<const TextLogitsSummary *>(impl_->filterSummaries.contents())[row];
-  const auto *tg = static_cast<const float *>(impl_->filterTgSums.contents()) + uint64_t{row} * TEXT_FILTER_GROUPS;
-  double sum = 0.0;
-  for (uint32_t g = 0; g < TEXT_FILTER_GROUPS; ++g) sum += tg[g];
   const auto *cands =
       static_cast<const TextCandidate *>(impl_->filterCandidates.contents()) + uint64_t{row} * TEXT_MAX_CANDIDATES;
-  return NemoFilteredLogits{s.max_val, s.nonfinite != 0, s.overflow != 0, sum,
+  return NemoFilteredLogits{s.max_val, s.nonfinite != 0, s.overflow != 0,
                             {cands, std::min<uint32_t>(s.count, TEXT_MAX_CANDIDATES)}};
 }
 

@@ -18,6 +18,7 @@ namespace {
 constexpr uint32_t kQuery = SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH;
 constexpr uint32_t kIndex = SPARSE_INDEX_HEADS * SPARSE_INDEX_WIDTH;
 constexpr uint32_t kScoreRows = 64;
+constexpr uint32_t kLatentBatchMinRows = 200u;
 
 uint32_t mqaSplitCount(uint32_t maxKeys, uint32_t rows) noexcept {
   if (rows > 16u || maxKeys <= SPARSE_MQA_SPLIT_KEYS) return 1u;
@@ -133,12 +134,13 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
     requireBytes(m.scales, uint64_t{m.inputs / 32u} * m.outputs * 2, "Q8 text scales");
     if (rows >= 32 && !floatOutput && m.outputs % 64 == 0 && m.inputs % 64 == 0 &&
         x.sizeBytes() >= uint64_t{(rows + 63u) / 64u * 64u} * m.inputs * 2) {
-      // At 2048 rows the accelerator reuses each unpacked matrix across
-      // 32 row tiles. Smaller batches keep their fused tile.
+      // At 1024+ rows the accelerator reuses each unpacked wide matrix across
+      // row tiles; narrow outputs and smaller batches keep their fused tile.
       const uint64_t elements = uint64_t{m.inputs} * m.outputs;
-      if (rows >= 2048 && backend_.capabilities().gpuClass() != GpuClass::Apple9 &&
-          m.inputs % 128 == 0 && m.outputs % 128 == 0 && m.outputs <= zeros_.sizeBytes() / 2 &&
-          elements * 2 <= unpacked_.sizeBytes()) {
+      const uint32_t minUnpackOutputs = rows >= 2048 ? 512u : 1024u;
+      if (rows >= 1024 && backend_.capabilities().gpuClass() != GpuClass::Apple9 &&
+          m.inputs % 128 == 0 && m.outputs % 128 == 0 && m.outputs >= minUnpackOutputs &&
+          m.outputs <= zeros_.sizeBytes() / 2 && elements * 2 <= unpacked_.sizeBytes()) {
         graph.add("text_unpack_q8", {m.values, m.scales, unpacked_}, {elements / 1024, 1, 1}, {256, 1, 1});
         graph.add("dense_linear_m64n128s4_striped", {x, unpacked_, zeros_, out},
                   DenseLinearParams{rows, m.outputs, m.inputs, 0},
@@ -405,7 +407,7 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
   }
   graph.add("latent_routes", {logits_, w.bias, routes_, scales_}, {rows, 1, 1}, {32, 1, 1});
   const uint32_t count = rows * LATENT_ROUTES;
-  if (rows >= 128) {
+  if (rows >= kLatentBatchMinRows) {
     graph.add("latent_group", {routes_, grouped_, tileDescs_},
               GroupParams{count, 64u, LATENT_HIDDEN / LATENT_EXPAND_TILE, LATENT_WIDTH / LATENT_CONTRACT_TILE},
               {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
@@ -418,12 +420,12 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
 void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {
   const uint32_t count = rows * LATENT_ROUTES;
   // Only gather once the mixer and shared FFN have released packed scratch.
-  if (rows >= 128)
+  if (rows >= kLatentBatchMinRows)
     graph.add("latent_gather_x", {latent_, grouped_, groupedLatent_}, {count, 1, 1}, {128, 1, 1});
   if (w.stream) {
     auto slots = w.stream->slotTable(w.streamLayer);
     auto chunks = w.stream->liveChunks();
-    if (rows >= 128) {
+    if (rows >= kLatentBatchMinRows) {
       const uint32_t tiles = count / 64 + LATENT_EXPERTS;
       graph.add("latent_expand_batch_streamed", {groupedLatent_, slots, grouped_, tileDescs_, expertHidden_},
                 {LATENT_HIDDEN / LATENT_EXPAND_TILE, tiles, 1}, metal::IndirectGrid{tileDescs_, 0},
@@ -453,7 +455,7 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
       requireBytes(m->codes, elements / 2, "expert weights");
       requireBytes(m->scales, elements / 32, "expert scales");
     }
-    if (rows >= 128) {
+    if (rows >= kLatentBatchMinRows) {
       const uint32_t tiles = count / 64 + LATENT_EXPERTS;
       graph.add("latent_expand_batch",
                 {groupedLatent_, w.expand.codes, w.expand.scales, grouped_, tileDescs_, expertHidden_},
@@ -616,8 +618,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
   if (anySparse) {
     norm(input, w.normQ, w.biasQ, expanded_, WIDE_WIDTH);
     project(graph, w.indexQ, expanded_, indexQ_, totalRows);
-    graph.add("sparse_round", {indexQ_, expanded_, lanes.front().pages}, SparseRows{0, 0, kIndex, 1, slotBias},
-              {totalRows * kIndex / 128, 1, 1}, {128, 1, 1});
+    graph.add("sparse_round", {indexQ_, expanded_}, {totalRows * kIndex / 128, 1, 1}, {128, 1, 1});
     if (!packedQHeads) project(graph, w.heads, input, indexHeads_, totalRows);
     if (batchedLanes) {
       SparseBatchRows sparseMeta{0u, 0u, 1u, slotBias, {}};
@@ -678,64 +679,46 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
       }
     }
   }
+  auto dispatchMqa = [&](bool batched, const MetalBuffer &qBuf, const MetalBuffer &posBuf, const MetalBuffer &outBuf,
+                         uint32_t mqaSplits, uint32_t rowCount, const auto &params, const MetalBuffer *lanePages) {
+    const bool split = mqaSplits > 1;
+    std::vector<MetalBuffer> bufs =
+        fp8Kv ? std::vector<MetalBuffer>{qBuf, cache.keys, cache.keyScales, cache.values, cache.valueScales, posBuf}
+              : std::vector<MetalBuffer>{qBuf, cache.keys, cache.values, posBuf};
+    if (split) {
+      bufs.push_back(mqaPartials_);
+      bufs.push_back(mqaMeta_);
+    } else {
+      bufs.push_back(outBuf);
+    }
+    if (lanePages) bufs.push_back(*lanePages);
+    const char *kernel =
+        split ? (fp8Kv ? (batched ? "sparse_mqa_split_fp8_batch" : "sparse_mqa_split_fp8")
+                       : (batched ? "sparse_mqa_split_bf16_batch" : "sparse_mqa_split_bf16"))
+              : (fp8Kv ? (batched ? "sparse_mqa_fp8_batch" : "sparse_mqa_fp8")
+                       : (batched ? "sparse_mqa_bf16_batch" : "sparse_mqa_bf16"));
+    graph.add(kernel, std::move(bufs), params, {split ? mqaSplits : 1u, rowCount, 1}, {128, 1, 1});
+    if (batched) graph.addresses(pageTables);
+    if (split) {
+      graph.add("sparse_mqa_reduce", {mqaPartials_, mqaMeta_, outBuf},
+                SparseRows{0u, rowCount, 0u, mqaSplits, slotBias}, {SPARSE_QUERY_HEADS, rowCount, 1},
+                {SPARSE_MQA_WIDTH, 1, 1});
+    }
+  };
   if (batchedLanes) {
     const uint32_t mqaSplits = mqaSplitCount(batchMaxKeys, totalRows);
     batchMeta.splits = mqaSplits;
-    if (mqaSplits > 1) {
-      if (fp8Kv) {
-        graph.add("sparse_mqa_split_fp8_batch",
-                  {queries_, cache.keys, cache.keyScales, cache.values, cache.valueScales, positions_, mqaPartials_,
-                   mqaMeta_},
-                  batchMeta, {mqaSplits, totalRows, 1}, {128, 1, 1});
-      } else {
-        graph.add("sparse_mqa_split_bf16_batch",
-                  {queries_, cache.keys, cache.values, positions_, mqaPartials_, mqaMeta_}, batchMeta,
-                  {mqaSplits, totalRows, 1}, {128, 1, 1});
-      }
-      graph.addresses(pageTables);
-      graph.add("sparse_mqa_reduce", {mqaPartials_, mqaMeta_, expanded_},
-                SparseRows{0u, totalRows, 0u, mqaSplits, slotBias}, {SPARSE_QUERY_HEADS, totalRows, 1},
-                {SPARSE_MQA_WIDTH, 1, 1});
-    } else if (fp8Kv) {
-      graph.add("sparse_mqa_fp8_batch",
-                {queries_, cache.keys, cache.keyScales, cache.values, cache.valueScales, positions_, expanded_},
-                batchMeta, {1, totalRows, 1}, {128, 1, 1});
-      graph.addresses(pageTables);
-    } else {
-      graph.add("sparse_mqa_bf16_batch", {queries_, cache.keys, cache.values, positions_, expanded_}, batchMeta,
-                {1, totalRows, 1}, {128, 1, 1});
-      graph.addresses(pageTables);
-    }
+    dispatchMqa(true, queries_, positions_, expanded_, mqaSplits, totalRows, batchMeta, nullptr);
   } else {
     for (const auto &lane : lanes) {
       const uint32_t end = lane.position + lane.rows;
       const uint32_t maxKeys = std::min(end, SPARSE_KEYS);
       const uint32_t mqaSplits = mqaSplitCount(maxKeys, lane.rows);
       const SparseRows mqaParams{lane.position, lane.rows, end, mqaSplits, slotBias};
-      auto laneQ = rowView(queries_, lane.rowOffset, lane.rows, kQuery * 2);
-      auto lanePos = rowView(positions_, lane.rowOffset, lane.rows, SPARSE_KEYS * 4);
-      auto laneOut = rowView(expanded_, lane.rowOffset, lane.rows, kQuery * 2);
-      if (mqaSplits > 1) {
-        if (fp8Kv) {
-          graph.add("sparse_mqa_split_fp8",
-                    {laneQ, cache.keys, cache.keyScales, cache.values, cache.valueScales, lanePos,
-                     mqaPartials_, mqaMeta_, lane.pages},
-                    mqaParams, {mqaSplits, lane.rows, 1}, {128, 1, 1});
-        } else {
-          graph.add("sparse_mqa_split_bf16",
-                    {laneQ, cache.keys, cache.values, lanePos, mqaPartials_, mqaMeta_, lane.pages},
-                    mqaParams, {mqaSplits, lane.rows, 1}, {128, 1, 1});
-        }
-        graph.add("sparse_mqa_reduce", {mqaPartials_, mqaMeta_, laneOut}, mqaParams,
-                  {SPARSE_QUERY_HEADS, lane.rows, 1}, {SPARSE_MQA_WIDTH, 1, 1});
-      } else if (fp8Kv) {
-        graph.add("sparse_mqa_fp8",
-                  {laneQ, cache.keys, cache.keyScales, cache.values, cache.valueScales, lanePos, laneOut, lane.pages},
-                  mqaParams, {1, lane.rows, 1}, {128, 1, 1});
-      } else {
-        graph.add("sparse_mqa_bf16", {laneQ, cache.keys, cache.values, lanePos, laneOut, lane.pages}, mqaParams,
-                  {1, lane.rows, 1}, {128, 1, 1});
-      }
+      dispatchMqa(false, rowView(queries_, lane.rowOffset, lane.rows, kQuery * 2),
+                  rowView(positions_, lane.rowOffset, lane.rows, SPARSE_KEYS * 4),
+                  rowView(expanded_, lane.rowOffset, lane.rows, kQuery * 2), mqaSplits, lane.rows, mqaParams,
+                  &lane.pages);
     }
   }
   project(graph, w.out, expanded_, update, totalRows);
@@ -885,7 +868,7 @@ void HybridText::projectArgmax(CommandGraph &graph, const TextMatrix &head, cons
   requireBytes(streams, bytes * 2, "verify argmax scratch");
   auto values = backend_.view(streams, 0, bytes);
   auto indices = backend_.view(streams, bytes, bytes);
-  TextArgmaxParams p{head.inputs, head.outputs, rows, allowMask, 0.0f, 0u, 0u, 0u, {}};
+  TextArgmaxParams p{head.inputs, head.outputs, rows, allowMask, {}};
   if (!allowMask) {
     if (rowMasks.size() < rows) throw std::invalid_argument("missing per-row argmax masks");
     for (uint32_t r = 0; r < rows; ++r) p.row_masks[r] = rowMasks[r];
@@ -915,14 +898,13 @@ void HybridText::logitsArgmax(CommandGraph &graph, const MetalBuffer &logits, co
 }
 
 void HybridText::filterLogits(CommandGraph &graph, const MetalBuffer &logits, const MetalBuffer &filterRows,
-                              const MetalBuffer &summaries, const MetalBuffer &tgSums, const MetalBuffer &candidates,
+                              const MetalBuffer &summaries, const MetalBuffer &candidates,
                               uint32_t rows, uint32_t outputs) const {
   if (!rows || rows > capacity_) throw std::invalid_argument("invalid logits filter rows");
   constexpr uint32_t groups = TEXT_FILTER_GROUPS;
   requireBytes(logits, uint64_t{rows} * outputs * 4, "filter logits");
   requireBytes(filterRows, uint64_t{rows} * sizeof(TextLogitsFilterRow), "filter row params");
   requireBytes(summaries, uint64_t{rows} * sizeof(TextLogitsSummary), "filter summaries");
-  requireBytes(tgSums, uint64_t{rows} * groups * 4, "filter sums");
   requireBytes(candidates, uint64_t{rows} * TEXT_MAX_CANDIDATES * sizeof(TextCandidate), "filter candidates");
   const uint64_t groupBytes = uint64_t{rows} * groups * 4;
   requireBytes(streams, groupBytes, "filter max scratch");
@@ -930,8 +912,7 @@ void HybridText::filterLogits(CommandGraph &graph, const MetalBuffer &logits, co
   const TextLogitsFilterParams p{outputs, rows, groups, TEXT_MAX_CANDIDATES};
   graph.add("text_logits_row_max", {logits, filterRows, groupMax}, p, {groups, rows, 1}, {256, 1, 1});
   graph.add("text_logits_max_reduce", {groupMax, summaries}, p, {1, rows, 1}, {256, 1, 1});
-  graph.add("text_logits_row_filter", {logits, filterRows, summaries, tgSums, candidates}, p, {groups, rows, 1},
-            {256, 1, 1});
+  graph.add("text_logits_row_filter", {logits, filterRows, summaries, candidates}, p, {groups, rows, 1}, {256, 1, 1});
 }
 
 void HybridText::packVerifyIds(CommandGraph &graph, const MetalBuffer &anchorIds, const MetalBuffer &draftIds,

@@ -207,24 +207,24 @@ kernel void shared_routed_sum(device bfloat *shared [[buffer(0)]], device const 
 }
 
 // Bias chooses the routes. The normalized mixture uses the unbiased scores.
-kernel void latent_routes(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]],
-                          device uint *experts [[buffer(2)]], device float *weights [[buffer(3)]],
-                          uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-  float scores[LATENT_EXPERTS / 32];
-  for (uint i = 0; i < LATENT_EXPERTS / 32; ++i) {
-    const uint e = i * 32 + lane;
+template<bool StageRoutes>
+inline void latent_select_row(device const float *logits, device const float *bias, device uint *experts,
+                              device float *weights, threadgroup uint *tg_routes, uint row, uint lane) {
+  float scores[LATENT_EXPERTS / 32u];
+  for (uint i = 0; i < LATENT_EXPERTS / 32u; ++i) {
+    const uint e = i * 32u + lane;
     scores[i] = text_sigmoid(logits[row * LATENT_EXPERTS + e]) + bias[e];
   }
-  float sum = 0;
+  float sum = 0.0f;
   uint route[LATENT_ROUTES];
   float probability[LATENT_ROUTES];
   for (uint j = 0; j < LATENT_ROUTES; ++j) {
     float best = -INFINITY;
-    uint expert = 0;
-    for (uint i = 0; i < LATENT_EXPERTS / 32; ++i) {
+    uint expert = 0u;
+    for (uint i = 0; i < LATENT_EXPERTS / 32u; ++i) {
       if (scores[i] > best) {
         best = scores[i];
-        expert = i * 32 + lane;
+        expert = i * 32u + lane;
       }
     }
     const float largest = simd_max(best);
@@ -232,12 +232,20 @@ kernel void latent_routes(device const float *logits [[buffer(0)]], device const
     route[j] = index;
     probability[j] = text_sigmoid(logits[row * LATENT_EXPERTS + index]);
     sum += probability[j];
-    if (lane == index % 32) scores[index / 32] = -INFINITY;
+    if (lane == index % 32u) scores[index / 32u] = -INFINITY;
   }
   if (lane < LATENT_ROUTES) {
-    experts[row * LATENT_ROUTES + lane] = route[lane];
-    weights[row * LATENT_ROUTES + lane] = 3.16f * probability[lane] / sum;
+    const uint slot = row * LATENT_ROUTES + lane;
+    experts[slot] = route[lane];
+    weights[slot] = 3.16f * probability[lane] / sum;
+    if constexpr (StageRoutes) tg_routes[slot] = route[lane];
   }
+}
+
+kernel void latent_routes(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]],
+                          device uint *experts [[buffer(2)]], device float *weights [[buffer(3)]],
+                          uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  latent_select_row<false>(logits, bias, experts, weights, nullptr, row, lane);
 }
 
 constant float e2m1_signed[16] = {
@@ -452,115 +460,18 @@ kernel void latent_combine(device const bfloat *values [[buffer(0)]], device con
 
 // Group routes contiguously by expert with tile descriptors (expert, start, count)
 // and indirect dispatch arguments at tile_descs[0] (expand) and tile_descs[1] (contract).
-// params = {route_count, max_rows_per_tile, expand_grid_x, contract_grid_x}.
-kernel void latent_group(device const uint *routes [[buffer(0)]], device uint *grouped_routes [[buffer(1)]],
-                         device uint4 *tile_descs [[buffer(2)]], constant uint4 &params [[buffer(3)]],
-                         uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                         uint sg [[simdgroup_index_in_threadgroup]]) {
-  const uint count = params.x;
+template<typename RoutesPtr>
+inline void latent_group_tiles(RoutesPtr routes, uint count, uint4 params, device uint *grouped_routes,
+                               device uint4 *tile_descs, threadgroup atomic_uint (&counts)[LATENT_EXPERTS],
+                               threadgroup atomic_uint (&cursor)[LATENT_EXPERTS],
+                               threadgroup uint (&row_tops)[LATENT_EXPERTS / 32u],
+                               threadgroup uint (&tile_tops)[LATENT_EXPERTS / 32u],
+                               uint tid, uint lane, uint sg) {
   const uint max_rows = params.y;
-  threadgroup atomic_uint counts[LATENT_EXPERTS];
-  threadgroup atomic_uint cursor[LATENT_EXPERTS];
-  threadgroup uint row_tops[LATENT_EXPERTS / 32];
-  threadgroup uint tile_tops[LATENT_EXPERTS / 32];
   atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint i = tid; i < count; i += LATENT_EXPERTS)
     atomic_fetch_add_explicit(&counts[routes[i]], 1u, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint matches = atomic_load_explicit(&counts[tid], memory_order_relaxed);
-  const uint blocks = (matches + max_rows - 1u) / max_rows;
-  const uint row_inc = simd_prefix_inclusive_sum(matches);
-  const uint tile_inc = simd_prefix_inclusive_sum(blocks);
-  if (lane == 31) {
-    row_tops[sg] = row_inc;
-    tile_tops[sg] = tile_inc;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint row_start = row_inc - matches;
-  uint tile_start = tile_inc - blocks;
-  for (uint j = 0; j < sg; ++j) {
-    row_start += row_tops[j];
-    tile_start += tile_tops[j];
-  }
-  if (!tid) {
-    uint total_tiles = 0;
-    for (uint j = 0; j < LATENT_EXPERTS / 32; ++j) total_tiles += tile_tops[j];
-    tile_descs[0] = uint4(params.z, total_tiles, 1u, total_tiles);
-    tile_descs[1] = uint4(params.w, total_tiles, 1u, count);
-  }
-  for (uint b = 0; b < blocks; ++b) {
-    const uint s = row_start + b * max_rows;
-    const uint n = min(max_rows, matches - b * max_rows);
-    tile_descs[2 + tile_start + b] = uint4(tid, s, n, 0u);
-  }
-  atomic_store_explicit(&cursor[tid], row_start, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint i = tid; i < count; i += LATENT_EXPERTS) {
-    const uint pos = atomic_fetch_add_explicit(&cursor[routes[i]], 1u, memory_order_relaxed);
-    grouped_routes[pos] = i;
-  }
-}
-
-// Fused router top-10 selection + expert grouping for decode/verify batches
-// (rows = 2..16): 16 simdgroups (512 threads) compute routes for rows 0..rows-1
-// in parallel, stage them in threadgroup memory, and build grouped_routes +
-// indirect tile_descs without a device-memory barrier.
-// params = {rows, max_rows_per_tile, expand_grid_x, contract_grid_x}.
-kernel void latent_routes_group(device const float *logits [[buffer(0)]],
-                                device const float *bias [[buffer(1)]],
-                                device uint *experts [[buffer(2)]],
-                                device float *weights [[buffer(3)]],
-                                device uint *grouped_routes [[buffer(4)]],
-                                device uint4 *tile_descs [[buffer(5)]],
-                                constant uint4 &params [[buffer(6)]],
-                                uint tid [[thread_index_in_threadgroup]],
-                                uint lane [[thread_index_in_simdgroup]],
-                                uint sg [[simdgroup_index_in_threadgroup]]) {
-  const uint rows = params.x;
-  const uint max_rows = params.y;
-  const uint count = rows * LATENT_ROUTES;
-  threadgroup uint tg_routes[16u * LATENT_ROUTES];
-  threadgroup atomic_uint counts[LATENT_EXPERTS];
-  threadgroup atomic_uint cursor[LATENT_EXPERTS];
-  threadgroup uint row_tops[LATENT_EXPERTS / 32u];
-  threadgroup uint tile_tops[LATENT_EXPERTS / 32u];
-  atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
-  if (sg < rows) {
-    float scores[LATENT_EXPERTS / 32u];
-    for (uint i = 0; i < LATENT_EXPERTS / 32u; ++i) {
-      const uint e = i * 32u + lane;
-      scores[i] = text_sigmoid(logits[sg * LATENT_EXPERTS + e]) + bias[e];
-    }
-    float sum = 0.0f;
-    uint route[LATENT_ROUTES];
-    float probability[LATENT_ROUTES];
-    for (uint j = 0; j < LATENT_ROUTES; ++j) {
-      float best = -INFINITY;
-      uint expert = 0u;
-      for (uint i = 0; i < LATENT_EXPERTS / 32u; ++i) {
-        if (scores[i] > best) {
-          best = scores[i];
-          expert = i * 32u + lane;
-        }
-      }
-      const float largest = simd_max(best);
-      const uint index = simd_min(best == largest ? expert : LATENT_EXPERTS);
-      route[j] = index;
-      probability[j] = text_sigmoid(logits[sg * LATENT_EXPERTS + index]);
-      sum += probability[j];
-      if (lane == index % 32u) scores[index / 32u] = -INFINITY;
-    }
-    if (lane < LATENT_ROUTES) {
-      const uint slot = sg * LATENT_ROUTES + lane;
-      experts[slot] = route[lane];
-      weights[slot] = 3.16f * probability[lane] / sum;
-      tg_routes[slot] = route[lane];
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint i = tid; i < count; i += LATENT_EXPERTS)
-    atomic_fetch_add_explicit(&counts[tg_routes[i]], 1u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint matches = atomic_load_explicit(&counts[tid], memory_order_relaxed);
   const uint blocks = (matches + max_rows - 1u) / max_rows;
@@ -591,9 +502,47 @@ kernel void latent_routes_group(device const float *logits [[buffer(0)]],
   atomic_store_explicit(&cursor[tid], row_start, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint i = tid; i < count; i += LATENT_EXPERTS) {
-    const uint pos = atomic_fetch_add_explicit(&cursor[tg_routes[i]], 1u, memory_order_relaxed);
+    const uint pos = atomic_fetch_add_explicit(&cursor[routes[i]], 1u, memory_order_relaxed);
     grouped_routes[pos] = i;
   }
+}
+
+// params = {route_count, max_rows_per_tile, expand_grid_x, contract_grid_x}.
+kernel void latent_group(device const uint *routes [[buffer(0)]], device uint *grouped_routes [[buffer(1)]],
+                         device uint4 *tile_descs [[buffer(2)]], constant uint4 &params [[buffer(3)]],
+                         uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup atomic_uint counts[LATENT_EXPERTS];
+  threadgroup atomic_uint cursor[LATENT_EXPERTS];
+  threadgroup uint row_tops[LATENT_EXPERTS / 32u];
+  threadgroup uint tile_tops[LATENT_EXPERTS / 32u];
+  latent_group_tiles(routes, params.x, params, grouped_routes, tile_descs, counts, cursor, row_tops, tile_tops, tid,
+                     lane, sg);
+}
+
+// Fused router top-10 selection + expert grouping for decode/verify batches
+// (rows = 2..16): 16 simdgroups (512 threads) compute routes for rows 0..rows-1
+// in parallel, stage them in threadgroup memory, and build grouped_routes +
+// indirect tile_descs without a device-memory barrier.
+// params = {rows, max_rows_per_tile, expand_grid_x, contract_grid_x}.
+kernel void latent_routes_group(device const float *logits [[buffer(0)]],
+                                device const float *bias [[buffer(1)]],
+                                device uint *experts [[buffer(2)]],
+                                device float *weights [[buffer(3)]],
+                                device uint *grouped_routes [[buffer(4)]],
+                                device uint4 *tile_descs [[buffer(5)]],
+                                constant uint4 &params [[buffer(6)]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup uint tg_routes[16u * LATENT_ROUTES];
+  threadgroup atomic_uint counts[LATENT_EXPERTS];
+  threadgroup atomic_uint cursor[LATENT_EXPERTS];
+  threadgroup uint row_tops[LATENT_EXPERTS / 32u];
+  threadgroup uint tile_tops[LATENT_EXPERTS / 32u];
+  if (sg < params.x) latent_select_row<true>(logits, bias, experts, weights, tg_routes, sg, lane);
+  latent_group_tiles(tg_routes, params.x * LATENT_ROUTES, params, grouped_routes, tile_descs, counts, cursor, row_tops,
+                     tile_tops, tid, lane, sg);
 }
 
 // Gather latent activations [rows, LATENT_WIDTH] into contiguous grouped order.

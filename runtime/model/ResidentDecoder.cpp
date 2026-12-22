@@ -802,9 +802,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     const bool gpuFilter = s.usesGpuLogitFilter(lookahead);
     NemoChonk::DraftOptions draftOptions{};
     const bool sampledMtp = totalProps > 0 && s.sampling.temperature > 0.0;
-    if (gpuArgmax) {
-      draftOptions.allowMask = s.allowMask();
-    } else if (gpuFilter) {
+    if (gpuArgmax || count > 0) draftOptions.allowMask = s.allowMask();
+    if (gpuFilter) {
       draftOptions.allowMask = s.allowMask();
       draftOptions.invTemperature = static_cast<float>(1.0 / s.sampling.temperature);
       draftOptions.filterCutoffOffset =

@@ -401,7 +401,7 @@ void projectionsAndArgmax(MetalBackend &backend) {
       const auto winners = sharedBuffer(backend, argRows * 4);
       CommandGraph ag;
       ag.add("text_project_argmax", {x, w, vals, idxs},
-             TextArgmaxParams{inputs, outputs, argRows, TEXT_ALLOW_ALL, 0.0F, 0u, 0u, 0u, {}}, {groups, 1, 1});
+             TextArgmaxParams{inputs, outputs, argRows, TEXT_ALLOW_ALL, {}}, {groups, 1, 1});
       ag.add("prediction_argmax_pairs", {vals, idxs, winners}, TextArgmaxReduceParams{groups, argRows},
              {1, argRows, 1});
       static_cast<void>(backend.submitCommandAsync(ag.dispatches()).wait());
@@ -497,7 +497,7 @@ void multiRequestKernels(MetalBackend &backend) {
     const auto vals = sharedBuffer(backend, mRows * groups * 4);
     const auto idxs = sharedBuffer(backend, mRows * groups * 4);
     const auto winners = sharedBuffer(backend, mRows * 4);
-    TextArgmaxParams ap{inputs, outputs, mRows, 0u, 0.0F, 0u, 0u, 0u, {}};
+    TextArgmaxParams ap{inputs, outputs, mRows, 0u, {}};
     ap.row_masks[0] = TEXT_ALLOW_ALL;
     ap.row_masks[1] = TEXT_ALLOW_MASKED | TEXT_ALLOW_END;
     ap.row_masks[2] = TEXT_ALLOW_MASKED | TEXT_ALLOW_END_THINK;
@@ -524,20 +524,19 @@ void multiRequestKernels(MetalBackend &backend) {
       }
       require(gw[r] == expId, "mixed-mask text_project_argmax winner mismatch");
     }
-    // GPU logit filter (exact max, sum_exp, candidate list).
+    // GPU logit filter (exact max and candidate list).
     const auto fRows = sharedBuffer(backend, 2 * sizeof(TextLogitsFilterRow));
     const auto fGroupMax = sharedBuffer(backend, 2 * TEXT_FILTER_GROUPS * 4);
     const auto fSums = sharedBuffer(backend, 2 * sizeof(TextLogitsSummary));
-    const auto fTg = sharedBuffer(backend, 2 * TEXT_FILTER_GROUPS * 4);
     const auto fCands = sharedBuffer(backend, 2 * TEXT_MAX_CANDIDATES * sizeof(TextCandidate));
     auto *fr = static_cast<TextLogitsFilterRow *>(fRows.contents());
-    fr[0] = {TEXT_ALLOW_MASKED | TEXT_ALLOW_END, 1.25F, -2.0F, 1u};
-    fr[1] = {TEXT_ALLOW_ALL, 1.0F, -10.0F, 0u};
+    fr[0] = {TEXT_ALLOW_MASKED | TEXT_ALLOW_END, -2.0F, 1u, 0u};
+    fr[1] = {TEXT_ALLOW_ALL, -10.0F, 0u, 0u};
     const TextLogitsFilterParams fp{outputs, 2u, TEXT_FILTER_GROUPS, TEXT_MAX_CANDIDATES};
     CommandGraph fg;
     fg.add("text_logits_row_max", {yF32, fRows, fGroupMax}, fp, {TEXT_FILTER_GROUPS, 2, 1}, {256, 1, 1});
     fg.add("text_logits_max_reduce", {fGroupMax, fSums}, fp, {1, 2, 1}, {256, 1, 1});
-    fg.add("text_logits_row_filter", {yF32, fRows, fSums, fTg, fCands}, fp, {TEXT_FILTER_GROUPS, 2, 1}, {256, 1, 1});
+    fg.add("text_logits_row_filter", {yF32, fRows, fSums, fCands}, fp, {TEXT_FILTER_GROUPS, 2, 1}, {256, 1, 1});
     static_cast<void>(backend.submitCommandAsync(fg.dispatches()).wait());
     const auto *sums = static_cast<const TextLogitsSummary *>(fSums.contents());
     // pack_dflash_verify_ids: normal pack + clamp when treeSizes[lane] < 1 + proposals.
@@ -568,7 +567,6 @@ void multiRequestKernels(MetalBackend &backend) {
       for (size_t i = 0; i < expected.size(); ++i)
         require(oi[i] == expected[i], "pack_dflash_verify_ids mismatch");
     }
-    const auto *tg = static_cast<const float *>(fTg.contents());
     const auto *cands = static_cast<const TextCandidate *>(fCands.contents());
     for (uint32_t r = 0; r < 2; ++r) {
       float refMax = -INFINITY;
@@ -578,23 +576,17 @@ void multiRequestKernels(MetalBackend &backend) {
       }
       require(sums[r].max_val == refMax && sums[r].nonfinite == 0 && sums[r].overflow == 0,
               "text_logits_row_filter max mismatch");
-      double refSum = 0.0;
-      uint32_t refCount = 0;
-      for (uint32_t c = 0; c < outputs; ++c) {
-        if (r == 0 && c < 1000 && c != 2) continue;
-        const float v = gf[r * outputs + c];
-        if (v >= refMax + fr[r].cutoff_offset) {
-          refSum += std::exp((v - refMax) * fr[r].inv_temperature);
-          ++refCount;
-        }
-      }
-      double gotSum = 0.0;
-      for (uint32_t g = 0; g < TEXT_FILTER_GROUPS; ++g) gotSum += tg[r * TEXT_FILTER_GROUPS + g];
-      require(std::abs(gotSum - refSum) / std::max(1.0, refSum) < 1e-5, "text_logits_row_filter sum_exp mismatch");
       if (r == 0) {
+        uint32_t refCount = 0;
+        for (uint32_t c = 0; c < outputs; ++c) {
+          if (c < 1000 && c != 2) continue;
+          if (gf[c] >= refMax + fr[0].cutoff_offset) ++refCount;
+        }
         require(sums[0].count == refCount, "text_logits_row_filter candidate count mismatch");
         for (uint32_t i = 0; i < sums[0].count; ++i)
           require(cands[i].score == gf[cands[i].id], "text_logits_row_filter candidate value mismatch");
+      } else {
+        require(sums[1].count == 0, "text_logits_row_filter collected candidates when disabled");
       }
     }
   }
@@ -2055,10 +2047,10 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
     }
 
     auto *rp = static_cast<TextDraftRowParams *>(rowParams.contents());
-    rp[0] = TextDraftRowParams{TEXT_ALLOW_MASKED, 0.0f, 0u, 0u, 0u, {0u, 0u, 0u}};
-    rp[1] = TextDraftRowParams{TEXT_ALLOW_MASKED, 0.0f, 0u, 0u, 0u, {0u, 0u, 0u}};
-    rp[2] = TextDraftRowParams{TEXT_ALLOW_MASKED, 0.0f, 0u, 0u, 0u, {0u, 0u, 0u}};
-    rp[3] = TextDraftRowParams{TEXT_ALLOW_MASKED, 1.0f, 12345u, 6789u, 0u, {0u, 0u, 0u}};
+    rp[0] = TextDraftRowParams{TEXT_ALLOW_MASKED, 0.0f, 0u, 0u};
+    rp[1] = TextDraftRowParams{TEXT_ALLOW_MASKED, 0.0f, 0u, 0u};
+    rp[2] = TextDraftRowParams{TEXT_ALLOW_MASKED, 0.0f, 0u, 0u};
+    rp[3] = TextDraftRowParams{TEXT_ALLOW_MASKED, 1.0f, 12345u, 6789u};
     {
       CommandGraph g;
       ht.proposeProxy(g, head, proxy, xBuf, rowParams, idsOut, distOut, 4u);

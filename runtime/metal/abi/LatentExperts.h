@@ -66,18 +66,14 @@ struct TextArgmaxParams {
   uint32_t outputs;
   uint32_t rows;
   uint32_t allow_mask;
-  float inv_temperature;
-  uint32_t seed_lo;
-  uint32_t seed_hi;
-  uint32_t write_logits;
   uint32_t row_masks[8];
 };
 
 struct TextLogitsFilterRow {
   uint32_t allow_mask;
-  float inv_temperature;
   float cutoff_offset;
   uint32_t collect_candidates;
+  uint32_t pad;
 };
 
 struct TextLogitsFilterParams {
@@ -109,8 +105,6 @@ struct TextDraftRowParams {
   float inv_temperature;
   uint32_t seed_lo;
   uint32_t seed_hi;
-  uint32_t write_logits;
-  uint32_t pad[3];
 };
 
 struct TextLogitsArgmaxParams {

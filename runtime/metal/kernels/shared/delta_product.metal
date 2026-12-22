@@ -255,17 +255,18 @@ kernel void delta_carry_qkv(device const bfloat *packed [[buffer(0)]],
 
 // Threadgroup-staged Gated DeltaProduct recurrence: each 128-thread group owns
 // 16 value rows of one head (8 lanes x 16 keys = 128 per value row, 3 shuffles
-// per dot product). Blocks of 4 tokens keep threadgroup memory at 8.8 KiB so
-// 3 threadgroups run concurrently per core.
-constant constexpr uint kDeltaBlock = 4;
+// per dot product). Blocks of 8 tokens (17.6 KiB) halve threadgroup barriers
+// during prefill while keeping decode's fused stage at 4 tokens (10.3 KiB).
+constant constexpr uint kDeltaPrefillBlock = 8;
+constant constexpr uint kDeltaFusedBlock = 4;
 constant constexpr uint kDeltaRows = 16;
 
 struct DeltaStage {
-  alignas(16) float k[kDeltaBlock * GDP_STEPS * GDP_KEY];
-  alignas(16) float q[kDeltaBlock * GDP_KEY];
-  alignas(16) float v[kDeltaBlock * GDP_STEPS * kDeltaRows];
-  float decay[kDeltaBlock];
-  float beta[kDeltaBlock * GDP_STEPS];
+  alignas(16) float k[kDeltaPrefillBlock * GDP_STEPS * GDP_KEY];
+  alignas(16) float q[kDeltaPrefillBlock * GDP_KEY];
+  alignas(16) float v[kDeltaPrefillBlock * GDP_STEPS * kDeltaRows];
+  float decay[kDeltaPrefillBlock];
+  float beta[kDeltaPrefillBlock * GDP_STEPS];
 };
 
 kernel void delta_product(device const float4 *query [[buffer(0)]],
@@ -301,8 +302,8 @@ kernel void delta_product(device const float4 *query [[buffer(0)]],
   const float b_head = float(bias[head]);
   const uint snap_start = p.rows - p.snapshots;
 
-  for (uint start = 0; start < p.rows; start += kDeltaBlock) {
-    const uint count = min(kDeltaBlock, p.rows - start);
+  for (uint start = 0; start < p.rows; start += kDeltaPrefillBlock) {
+    const uint count = min(kDeltaPrefillBlock, p.rows - start);
 
     // Stage keys: count * 3 * 32 float4s (up to 768 float4s across 128 threads).
     for (uint i = tid; i < count * GDP_STEPS * 32; i += 128) {
@@ -406,11 +407,11 @@ kernel void delta_gate(device const float *rows [[buffer(0)]],
 // lanes, 8 float4s = 32 state floats per thread). Eliminates the intermediate
 // fp32 recurrent DRAM buffer and the separate delta_gate dispatch.
 struct DeltaFusedStage {
-  alignas(16) float k[kDeltaBlock * GDP_STEPS * GDP_KEY];
-  alignas(16) float q[kDeltaBlock * GDP_KEY];
-  alignas(16) float v[kDeltaBlock * GDP_STEPS * GDP_VALUE];
-  float decay[kDeltaBlock];
-  float beta[kDeltaBlock * GDP_STEPS];
+  alignas(16) float k[kDeltaFusedBlock * GDP_STEPS * GDP_KEY];
+  alignas(16) float q[kDeltaFusedBlock * GDP_KEY];
+  alignas(16) float v[kDeltaFusedBlock * GDP_STEPS * GDP_VALUE];
+  float decay[kDeltaFusedBlock];
+  float beta[kDeltaFusedBlock * GDP_STEPS];
   float norm_partial[8];
 };
 
@@ -442,8 +443,8 @@ inline void delta_product_gate_impl(device const float4 *query, device const flo
   const float nw = float(norm_w[head * GDP_VALUE + v]);
   const uint snap_start = rows - snapshots;
 
-  for (uint start = 0; start < rows; start += kDeltaBlock) {
-    const uint count = min(kDeltaBlock, rows - start);
+  for (uint start = 0; start < rows; start += kDeltaFusedBlock) {
+    const uint count = min(kDeltaFusedBlock, rows - start);
 
     for (uint i = tid; i < count * GDP_STEPS * 32; i += 256) {
       const uint t = i / (GDP_STEPS * 32);

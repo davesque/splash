@@ -630,24 +630,28 @@ inline bfloat4 decode_fp8_e4m3_bf16_4(uint packed, uint s_exp) {
 
 // Quantize BF16 rows into paged FP8 E4M3 codes and 1-byte UE8M0 scales per
 // 128 channels (halving index and target KV cache traffic and memory).
-kernel void sparse_quantize_fp8(device const bfloat *input [[buffer(0)]], device uchar *output [[buffer(1)]],
-                                device uchar *scales [[buffer(2)]], device const uint *pages [[buffer(3)]],
-                                constant SparseRows &p [[buffer(4)]], uint i [[thread_position_in_grid]],
-                                uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                                uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float peaks[4];
-  const float value = float(input[i]);
+inline void sparse_quantize_fp8_core(float value, uint slot, uint col, uint stride, device uchar *output,
+                                     device uchar *scales, uint tid, uint lane, uint sg,
+                                     threadgroup float (&peaks)[4]) {
   const float peak = simd_max(abs(value));
   if (!lane) peaks[sg] = peak;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float maximum = max(max(peaks[0], peaks[1]), max(peaks[2], peaks[3]));
   const int scale_exp = clamp(int(ceil(log2(max(maximum, 1e-10f) / 448.0f))) + 127, 1, 254);
   const float scale = as_type<float>(uint(scale_exp) << 23);
-  const uint row = i / p.score_stride;
-  const uint col = i % p.score_stride;
+  output[ulong(slot) * stride + col] = encode_fp8_e4m3(value / scale);
+  if (!tid) scales[ulong(slot) * (stride / 128u) + (col / 128u)] = uchar(scale_exp);
+}
+
+kernel void sparse_quantize_fp8(device const bfloat *input [[buffer(0)]], device uchar *output [[buffer(1)]],
+                                device uchar *scales [[buffer(2)]], device const uint *pages [[buffer(3)]],
+                                constant SparseRows &p [[buffer(4)]], uint i [[thread_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float peaks[4];
+  const uint row = i / p.score_stride, col = i % p.score_stride;
   const uint slot = sparse_address(pages, p.first_position + row + p.slot_bias);
-  output[ulong(slot) * p.score_stride + col] = encode_fp8_e4m3(value / scale);
-  if (!tid) scales[ulong(slot) * (p.score_stride / 128u) + (col / 128u)] = uchar(scale_exp);
+  sparse_quantize_fp8_core(float(input[i]), slot, col, p.score_stride, output, scales, tid, lane, sg, peaks);
 }
 
 // Batched multi-lane FP8 quantization into per-lane paged KV/index caches.
@@ -658,26 +662,16 @@ kernel void sparse_quantize_fp8_batch(device const bfloat *input [[buffer(0)]], 
                                       uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                                       uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float peaks[4];
-  const float value = float(input[i]);
-  const float peak = simd_max(abs(value));
-  if (!lane) peaks[sg] = peak;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float maximum = max(max(peaks[0], peaks[1]), max(peaks[2], peaks[3]));
-  const int scale_exp = clamp(int(ceil(log2(max(maximum, 1e-10f) / 448.0f))) + 127, 1, 254);
-  const float scale = as_type<float>(uint(scale_exp) << 23);
-  const uint row = i / p.score_stride;
-  const uint col = i % p.score_stride;
+  const uint row = i / p.score_stride, col = i % p.score_stride;
   const SparseRowMeta rm = p.row[row];
   device const uint *pages = reinterpret_cast<device const uint *>(page_tables[rm.page_table]);
   const uint slot = sparse_address(pages, rm.position + p.slot_bias);
-  output[ulong(slot) * p.score_stride + col] = encode_fp8_e4m3(value / scale);
-  if (!tid) scales[ulong(slot) * (p.score_stride / 128u) + (col / 128u)] = uchar(scale_exp);
+  sparse_quantize_fp8_core(float(input[i]), slot, col, p.score_stride, output, scales, tid, lane, sg, peaks);
 }
 
 // E4M3, rounded with a shared power-of-two scale per 128 channels (used for
 // indexer queries, which stay BF16 for direct MPP matmul consumption).
 kernel void sparse_round(device const bfloat *input [[buffer(0)]], device bfloat *output [[buffer(1)]],
-                         device const uint *pages [[buffer(2)]], constant SparseRows &p [[buffer(3)]],
                          uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
                          uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float peaks[4];
@@ -689,13 +683,43 @@ kernel void sparse_round(device const bfloat *input [[buffer(0)]], device bfloat
   const float scale = exp2(ceil(log2(max(maximum, 1e-10f) / 448.0f)));
   const float unscaled = value / scale;
   const float step = exp2(max(-9.0f, floor(log2(max(abs(unscaled), 0x1p-6f))) - 3.0f));
-  const uint slot = p.rows ? sparse_address(pages, p.first_position + i / p.score_stride + p.slot_bias) * p.score_stride +
-                             i % p.score_stride : i;
-  output[slot] = bfloat(rint(unscaled / step) * step * scale);
+  output[i] = bfloat(rint(unscaled / step) * step * scale);
 }
 
-// Single-row MTP decode indexer scorer: direct register dot product over
-// coalesced 128-byte FP8 keys, no threadgroup staging or barrier.
+// Direct register dot product over coalesced 128-byte FP8 keys, shared by
+// single-row decode and batched multi-lane decode indexer scoring.
+inline void sparse_token_scores_row_core(device const bfloat *query_row, device const uchar *keys,
+                                         device const uchar *key_scales, device const bfloat *weight_row,
+                                         device float *row_scores, device const uint *pages, uint end, uint key0,
+                                         uint slot_bias, uint lane, uint sg) {
+  if (key0 >= end) return;
+  const uint block_keys = min(32u, end - key0);
+  constexpr float kInvSqrt = 1.0f / 22.627416997969522f;
+  device const bfloat4 *qr = reinterpret_cast<device const bfloat4 *>(query_row);
+  const float4 q0 = float4(qr[0 * 32 + lane]);
+  const float4 q1 = float4(qr[1 * 32 + lane]);
+  const float4 q2 = float4(qr[2 * 32 + lane]);
+  const float4 q3 = float4(qr[3 * 32 + lane]);
+  const float w0 = float(weight_row[0]) * kInvSqrt;
+  const float w1 = float(weight_row[1]) * kInvSqrt;
+  const float w2 = float(weight_row[2]) * kInvSqrt;
+  const float w3 = float(weight_row[3]) * kInvSqrt;
+  for (uint j = 0; j < 8u; ++j) {
+    const uint k_local = sg * 8u + j;
+    if (k_local >= block_keys) break;
+    const uint slot = sparse_address(pages, key0 + k_local + slot_bias);
+    const uint packed = reinterpret_cast<device const uint *>(keys + ulong(slot) * SPARSE_INDEX_WIDTH)[lane];
+    const float scale = as_type<float>(uint(key_scales[slot]) << 23);
+    const float4 kv = decode_fp8_e4m3_4(packed, scale);
+    const float d0 = simd_sum(dot(q0, kv));
+    const float d1 = simd_sum(dot(q1, kv));
+    const float d2 = simd_sum(dot(q2, kv));
+    const float d3 = simd_sum(dot(q3, kv));
+    if (!lane)
+      row_scores[key0 + k_local] = max(0.0f, d0) * w0 + max(0.0f, d1) * w1 + max(0.0f, d2) * w2 + max(0.0f, d3) * w3;
+  }
+}
+
 kernel void sparse_token_scores_row1(device const bfloat *queries [[buffer(0)]],
                                      device const uchar *keys [[buffer(1)]],
                                      device const uchar *key_scales [[buffer(2)]],
@@ -706,34 +730,8 @@ kernel void sparse_token_scores_row1(device const bfloat *queries [[buffer(0)]],
                                      uint group [[threadgroup_position_in_grid]],
                                      uint lane [[thread_index_in_simdgroup]],
                                      uint sg [[simdgroup_index_in_threadgroup]]) {
-  const uint key0 = group * 32;
-  const uint end = p.first_position + 1;
-  if (key0 >= end) return;
-  const uint block_keys = min(32u, end - key0);
-  constexpr float kInvSqrt = 1.0f / 22.627416997969522f;
-  device const bfloat4 *qr = reinterpret_cast<device const bfloat4 *>(queries);
-  const float4 q0 = float4(qr[0 * 32 + lane]);
-  const float4 q1 = float4(qr[1 * 32 + lane]);
-  const float4 q2 = float4(qr[2 * 32 + lane]);
-  const float4 q3 = float4(qr[3 * 32 + lane]);
-  const float w0 = float(weights[0]) * kInvSqrt;
-  const float w1 = float(weights[1]) * kInvSqrt;
-  const float w2 = float(weights[2]) * kInvSqrt;
-  const float w3 = float(weights[3]) * kInvSqrt;
-  for (uint j = 0; j < 8; ++j) {
-    const uint k_local = sg * 8 + j;
-    if (k_local >= block_keys) break;
-    const uint slot = sparse_address(pages, key0 + k_local + p.slot_bias);
-    const uint packed = reinterpret_cast<device const uint *>(keys + ulong(slot) * SPARSE_INDEX_WIDTH)[lane];
-    const float scale = as_type<float>(uint(key_scales[slot]) << 23);
-    const float4 kv = decode_fp8_e4m3_4(packed, scale);
-    const float d0 = simd_sum(dot(q0, kv));
-    const float d1 = simd_sum(dot(q1, kv));
-    const float d2 = simd_sum(dot(q2, kv));
-    const float d3 = simd_sum(dot(q3, kv));
-    if (!lane)
-      scores[key0 + k_local] = max(0.0f, d0) * w0 + max(0.0f, d1) * w1 + max(0.0f, d2) * w2 + max(0.0f, d3) * w3;
-  }
+  sparse_token_scores_row_core(queries, keys, key_scales, weights, scores, pages, p.first_position + 1u, group * 32u,
+                               p.slot_bias, lane, sg);
 }
 
 // Batched multi-lane indexer scorer for sparse decode rows (up to 32 rows across
@@ -751,38 +749,10 @@ kernel void sparse_token_scores_batch(device const bfloat *queries [[buffer(0)]]
   const uint s = group.y;
   if (s >= p.total_rows) return;
   const SparseRowMeta rm = p.row[s];
-  const uint end = rm.position + 1u;
-  const uint key0 = group.x * 32u;
-  if (key0 >= end) return;
-  const uint block_keys = min(32u, end - key0);
   device const uint *pages = reinterpret_cast<device const uint *>(page_tables[rm.page_table]);
-  constexpr float kInvSqrt = 1.0f / 22.627416997969522f;
-  device const bfloat4 *qr =
-      reinterpret_cast<device const bfloat4 *>(queries + ulong(rm.src_row) * SPARSE_INDEX_HEADS * SPARSE_INDEX_WIDTH);
-  const float4 q0 = float4(qr[0 * 32 + lane]);
-  const float4 q1 = float4(qr[1 * 32 + lane]);
-  const float4 q2 = float4(qr[2 * 32 + lane]);
-  const float4 q3 = float4(qr[3 * 32 + lane]);
-  device const bfloat *wr = weights + ulong(rm.src_row) * SPARSE_INDEX_HEADS;
-  const float w0 = float(wr[0]) * kInvSqrt;
-  const float w1 = float(wr[1]) * kInvSqrt;
-  const float w2 = float(wr[2]) * kInvSqrt;
-  const float w3 = float(wr[3]) * kInvSqrt;
-  device float *row_scores = scores + ulong(s) * p.score_stride;
-  for (uint j = 0; j < 8u; ++j) {
-    const uint k_local = sg * 8u + j;
-    if (k_local >= block_keys) break;
-    const uint slot = sparse_address(pages, key0 + k_local + p.slot_bias);
-    const uint packed = reinterpret_cast<device const uint *>(keys + ulong(slot) * SPARSE_INDEX_WIDTH)[lane];
-    const float scale = as_type<float>(uint(key_scales[slot]) << 23);
-    const float4 kv = decode_fp8_e4m3_4(packed, scale);
-    const float d0 = simd_sum(dot(q0, kv));
-    const float d1 = simd_sum(dot(q1, kv));
-    const float d2 = simd_sum(dot(q2, kv));
-    const float d3 = simd_sum(dot(q3, kv));
-    if (!lane)
-      row_scores[key0 + k_local] = max(0.0f, d0) * w0 + max(0.0f, d1) * w1 + max(0.0f, d2) * w2 + max(0.0f, d3) * w3;
-  }
+  sparse_token_scores_row_core(queries + ulong(rm.src_row) * SPARSE_INDEX_HEADS * SPARSE_INDEX_WIDTH, keys, key_scales,
+                               weights + ulong(rm.src_row) * SPARSE_INDEX_HEADS, scores + ulong(s) * p.score_stride,
+                               pages, rm.position + 1u, group.x * 32u, p.slot_bias, lane, sg);
 }
 
 // Multi-row decode / small-batch indexer scorer (rows >= 2): 4 query rows x 4

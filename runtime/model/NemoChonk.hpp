@@ -35,7 +35,6 @@ struct NemoFilteredLogits final {
   float maxVal = 0.0f;
   bool nonfinite = false;
   bool overflow = false;
-  double sumExp = 0.0;
   std::span<const TextCandidate> candidates;
 };
 

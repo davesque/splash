@@ -257,22 +257,16 @@ kernel void text_logits_max_reduce(device const float *group_max [[buffer(0)]],
 kernel void text_logits_row_filter(device const float *logits [[buffer(0)]],
                                    device const TextLogitsFilterRow *rows [[buffer(1)]],
                                    device TextLogitsSummary *summaries [[buffer(2)]],
-                                   device float *tg_sums [[buffer(3)]],
-                                   device TextCandidate *candidates [[buffer(4)]],
-                                   constant TextLogitsFilterParams &p [[buffer(5)]],
+                                   device TextCandidate *candidates [[buffer(3)]],
+                                   constant TextLogitsFilterParams &p [[buffer(4)]],
                                    uint2 group [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]],
-                                   uint lane [[thread_index_in_simdgroup]],
-                                   uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float sg_sum[8];
+                                   uint lane [[thread_index_in_simdgroup]]) {
   const uint row = group.y;
   const uint g = group.x;
-  const float max_val = summaries[row].max_val;
-  if (summaries[row].nonfinite || !isfinite(max_val)) {
-    if (!tid) tg_sums[ulong(row) * p.groups + g] = 0.0f;
-    return;
-  }
   const TextLogitsFilterRow fr = rows[row];
+  const float max_val = summaries[row].max_val;
+  if (!fr.collect_candidates || summaries[row].nonfinite || !isfinite(max_val)) return;
   const float cutoff = max_val + fr.cutoff_offset;
   device const float *row_logits = logits + ulong(row) * p.outputs;
   device atomic_uint *count_ptr = reinterpret_cast<device atomic_uint *>(&summaries[row].count);
@@ -280,34 +274,22 @@ kernel void text_logits_row_filter(device const float *logits [[buffer(0)]],
   device TextCandidate *row_cands = candidates + ulong(row) * p.max_candidates;
   const uint stride = p.groups * 256u;
   const uint full_iters = (p.outputs + stride - 1u) / stride;
-  float local_sum = 0.0f;
   for (uint it = 0; it < full_iters; ++it) {
     const uint col = it * stride + g * 256u + tid;
     const bool valid = (col < p.outputs) && text_token_allowed(col, fr.allow_mask);
     const float v = valid ? row_logits[col] : -INFINITY;
     const bool keep = valid && (v >= cutoff);
-    if (keep && fr.inv_temperature > 0.0f) local_sum += exp((v - max_val) * fr.inv_temperature);
-    if (fr.collect_candidates) {
-      const uint mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(keep)));
-      if (mask) {
-        uint base = 0u;
-        if (!lane) base = atomic_fetch_add_explicit(count_ptr, popcount(mask), memory_order_relaxed);
-        base = simd_broadcast_first(base);
-        if (keep) {
-          const uint pos = base + popcount(mask & ((1u << lane) - 1u));
-          if (pos < p.max_candidates) row_cands[pos] = TextCandidate{col, v};
-          else atomic_store_explicit(over_ptr, 1u, memory_order_relaxed);
-        }
+    const uint mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(keep)));
+    if (mask) {
+      uint base = 0u;
+      if (!lane) base = atomic_fetch_add_explicit(count_ptr, popcount(mask), memory_order_relaxed);
+      base = simd_broadcast_first(base);
+      if (keep) {
+        const uint pos = base + popcount(mask & ((1u << lane) - 1u));
+        if (pos < p.max_candidates) row_cands[pos] = TextCandidate{col, v};
+        else atomic_store_explicit(over_ptr, 1u, memory_order_relaxed);
       }
     }
-  }
-  const float ssum = simd_sum(local_sum);
-  if (!lane) sg_sum[sg] = ssum;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (!tid) {
-    float total = 0.0f;
-    for (uint s = 0; s < 8u; ++s) total += sg_sum[s];
-    tg_sums[ulong(row) * p.groups + g] = total;
   }
 }
 
