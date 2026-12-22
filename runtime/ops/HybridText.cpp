@@ -151,35 +151,26 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
                x.sizeBytes() >= uint64_t{(rows + 15u) / 16u * 16u} * m.inputs * 2) {
       graph.add("text_project_q8_m16", {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
                 {m.outputs / 64u, (rows + 15u) / 16u, 1}, {128, 1, 1});
-    } else if (rows <= 4) {
-      static constexpr const char *kQ8Bf16[4] = {"text_project_q8_r1", "text_project_q8_r2", "text_project_q8_r3",
-                                                 "text_project_q8_r4"};
-      static constexpr const char *kQ8F32[4] = {"text_project_q8_f32_r1", "text_project_q8_f32_r2",
-                                                "text_project_q8_f32_r3", "text_project_q8_f32_r4"};
-      static constexpr const char *kQ8Relu2[4] = {"text_project_q8_relu2_r1", "text_project_q8_relu2_r2",
-                                                  "text_project_q8_relu2_r3", "text_project_q8_relu2_r4"};
-      static constexpr const char *kQ8Add[4] = {"text_project_q8_add_r1", "text_project_q8_add_r2",
-                                                "text_project_q8_add_r3", "text_project_q8_add_r4"};
-      const char *const *table =
-          floatOutput ? kQ8F32
-                      : (epilogue == TextEpilogue::Relu2 ? kQ8Relu2 : (epilogue == TextEpilogue::Add ? kQ8Add : kQ8Bf16));
-      graph.add(table[rows - 1], {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
-                {(m.outputs + 7u) / 8u, 1, 1}, {128, 1, 1});
     } else if (rows <= 8) {
-      // Keep rows 5..8 (prompt lookup / DFlash2 verify) on the exact FP32
-      // scalar Q8 path so greedy decode stays bit-identical to rows 1..4.
-      static constexpr const char *kQ8Bf16[4] = {"text_project_q8_r5", "text_project_q8_r6", "text_project_q8_r7",
-                                                 "text_project_q8_r8"};
-      static constexpr const char *kQ8F32[4] = {"text_project_q8_f32_r5", "text_project_q8_f32_r6",
+      static constexpr const char *kQ8Bf16[8] = {"text_project_q8_r1", "text_project_q8_r2", "text_project_q8_r3",
+                                                 "text_project_q8_r4", "text_project_q8_r5", "text_project_q8_r6",
+                                                 "text_project_q8_r7", "text_project_q8_r8"};
+      static constexpr const char *kQ8F32[8] = {"text_project_q8_f32_r1", "text_project_q8_f32_r2",
+                                                "text_project_q8_f32_r3", "text_project_q8_f32_r4",
+                                                "text_project_q8_f32_r5", "text_project_q8_f32_r6",
                                                 "text_project_q8_f32_r7", "text_project_q8_f32_r8"};
-      static constexpr const char *kQ8Relu2[4] = {"text_project_q8_relu2_r5", "text_project_q8_relu2_r6",
+      static constexpr const char *kQ8Relu2[8] = {"text_project_q8_relu2_r1", "text_project_q8_relu2_r2",
+                                                  "text_project_q8_relu2_r3", "text_project_q8_relu2_r4",
+                                                  "text_project_q8_relu2_r5", "text_project_q8_relu2_r6",
                                                   "text_project_q8_relu2_r7", "text_project_q8_relu2_r8"};
-      static constexpr const char *kQ8Add[4] = {"text_project_q8_add_r5", "text_project_q8_add_r6",
+      static constexpr const char *kQ8Add[8] = {"text_project_q8_add_r1", "text_project_q8_add_r2",
+                                                "text_project_q8_add_r3", "text_project_q8_add_r4",
+                                                "text_project_q8_add_r5", "text_project_q8_add_r6",
                                                 "text_project_q8_add_r7", "text_project_q8_add_r8"};
       const char *const *table =
           floatOutput ? kQ8F32
                       : (epilogue == TextEpilogue::Relu2 ? kQ8Relu2 : (epilogue == TextEpilogue::Add ? kQ8Add : kQ8Bf16));
-      graph.add(table[rows - 5], {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+      graph.add(table[rows - 1], {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
                 {(m.outputs + 3u) / 4u, 1, 1}, {128, 1, 1});
     } else {
       graph.add(floatOutput ? "text_project_q8_f32" : "text_project_q8_bf16", {x, m.values, m.scales, out},
@@ -193,38 +184,26 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
     DenseWeights w{m.values, zeros_};
     DenseLinear::requireWeights(w, m.outputs, m.inputs, "text projection");
     linear_.add(graph, w, m.outputs, m.inputs, x, out, rows);
-  } else if (rows <= 4 && m.inputs % 8 == 0) {
-    static constexpr const char *kDualBf16[4] = {"text_project_bf16_r1", "text_project_bf16_r2",
-                                                 "text_project_bf16_r3", "text_project_bf16_r4"};
-    static constexpr const char *kDualRelu2[4] = {"text_project_bf16_relu2_r1", "text_project_bf16_relu2_r2",
-                                                  "text_project_bf16_relu2_r3", "text_project_bf16_relu2_r4"};
-    static constexpr const char *kDualAdd[4] = {"text_project_bf16_add_r1", "text_project_bf16_add_r2",
-                                                "text_project_bf16_add_r3", "text_project_bf16_add_r4"};
-    static constexpr const char *kDualF32[4] = {"text_project_f32_r1", "text_project_f32_r2",
-                                                "text_project_f32_r3", "text_project_f32_r4"};
-    const char *const *table = floatOutput
-                                   ? kDualF32
-                                   : (epilogue == TextEpilogue::Relu2 ? kDualRelu2
-                                                                      : (epilogue == TextEpilogue::Add ? kDualAdd : kDualBf16));
-    graph.add(table[rows - 1], {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
-              {(m.outputs + 7) / 8, 1, 1}, {128, 1, 1});
   } else if (rows <= 8 && m.inputs % 8 == 0) {
-    // Keep rows 5..8 on the exact scalar BF16 path so 8-row verify stays
-    // bit-identical to single-row and 4-row decode.
-    static constexpr const char *kSingleBf16[4] = {"text_project_bf16_r5", "text_project_bf16_r6",
-                                                   "text_project_bf16_r7", "text_project_bf16_r8"};
-    static constexpr const char *kSingleRelu2[4] = {"text_project_bf16_relu2_r5", "text_project_bf16_relu2_r6",
-                                                    "text_project_bf16_relu2_r7", "text_project_bf16_relu2_r8"};
-    static constexpr const char *kSingleAdd[4] = {"text_project_bf16_add_r5", "text_project_bf16_add_r6",
-                                                  "text_project_bf16_add_r7", "text_project_bf16_add_r8"};
-    static constexpr const char *kSingleF32[4] = {"text_project_f32_r5", "text_project_f32_r6",
-                                                  "text_project_f32_r7", "text_project_f32_r8"};
+    static constexpr const char *kBf16[8] = {"text_project_bf16_r1", "text_project_bf16_r2", "text_project_bf16_r3",
+                                             "text_project_bf16_r4", "text_project_bf16_r5", "text_project_bf16_r6",
+                                             "text_project_bf16_r7", "text_project_bf16_r8"};
+    static constexpr const char *kRelu2[8] = {"text_project_bf16_relu2_r1", "text_project_bf16_relu2_r2",
+                                              "text_project_bf16_relu2_r3", "text_project_bf16_relu2_r4",
+                                              "text_project_bf16_relu2_r5", "text_project_bf16_relu2_r6",
+                                              "text_project_bf16_relu2_r7", "text_project_bf16_relu2_r8"};
+    static constexpr const char *kAdd[8] = {"text_project_bf16_add_r1", "text_project_bf16_add_r2",
+                                            "text_project_bf16_add_r3", "text_project_bf16_add_r4",
+                                            "text_project_bf16_add_r5", "text_project_bf16_add_r6",
+                                            "text_project_bf16_add_r7", "text_project_bf16_add_r8"};
+    static constexpr const char *kF32[8] = {"text_project_f32_r1", "text_project_f32_r2", "text_project_f32_r3",
+                                            "text_project_f32_r4", "text_project_f32_r5", "text_project_f32_r6",
+                                            "text_project_f32_r7", "text_project_f32_r8"};
     const char *const *table =
-        floatOutput ? kSingleF32
-                    : (epilogue == TextEpilogue::Relu2 ? kSingleRelu2
-                                                       : (epilogue == TextEpilogue::Add ? kSingleAdd : kSingleBf16));
-    graph.add(table[rows - 5], {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
-              {(m.outputs + 3) / 4, 1, 1}, {128, 1, 1});
+        floatOutput ? kF32
+                    : (epilogue == TextEpilogue::Relu2 ? kRelu2 : (epilogue == TextEpilogue::Add ? kAdd : kBf16));
+    graph.add(table[rows - 1], {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+              {(m.outputs + 3u) / 4u, 1, 1}, {128, 1, 1});
   } else if (rows >= 16 && m.inputs % 32 == 0) {
     const GgufFloatParams p{rows, m.inputs, {m.outputs, 0}, {m.outputs, 0}, {0, 0}, 0};
     graph.add(floatOutput ? "gguf_float_na_bf16_f32" : "gguf_float_na_bf16_bf16",
@@ -253,7 +232,7 @@ void HybridText::projectSplitF32Bf16(CommandGraph &graph, const TextMatrix &m, c
       "text_project_bf16_split_f32_bf16_r3", "text_project_bf16_split_f32_bf16_r4",
       "text_project_bf16_split_f32_bf16_r5", "text_project_bf16_split_f32_bf16_r6",
       "text_project_bf16_split_f32_bf16_r7", "text_project_bf16_split_f32_bf16_r8"};
-  const uint32_t gridX = rows <= 4 ? (m.outputs + 7u) / 8u : (m.outputs + 3u) / 4u;
+  const uint32_t gridX = (m.outputs + 3u) / 4u;
   graph.add(kNames[rows - 1], {x, m.values, outF32, outBf16}, TextSplit2Params{m.inputs, out0, out1, rows},
             {gridX, 1, 1}, {128, 1, 1});
 }
@@ -271,7 +250,7 @@ void HybridText::projectSplit2(CommandGraph &graph, const TextMatrix &m, const M
                                             "text_project_bf16_split2_r3", "text_project_bf16_split2_r4",
                                             "text_project_bf16_split2_r5", "text_project_bf16_split2_r6",
                                             "text_project_bf16_split2_r7", "text_project_bf16_split2_r8"};
-  const uint32_t gridX = rows <= 4 ? (m.outputs + 7u) / 8u : (m.outputs + 3u) / 4u;
+  const uint32_t gridX = (m.outputs + 3u) / 4u;
   graph.add(kNames[rows - 1], {x, m.values, out0Buf, out1Buf}, TextSplit2Params{m.inputs, out0, out1, rows},
             {gridX, 1, 1}, {128, 1, 1});
 }
@@ -285,7 +264,7 @@ void HybridText::projectSplit3(CommandGraph &graph, const TextMatrix &m, const M
   requireBytes(out0Buf, uint64_t{rows} * out0 * 2, "text split3 output 0");
   requireBytes(out1Buf, uint64_t{rows} * out1 * 2, "text split3 output 1");
   requireBytes(out2Buf, uint64_t{rows} * out2 * 2, "text split3 output 2");
-  const uint32_t gridX = rows <= 4 ? (m.outputs + 7u) / 8u : (m.outputs + 3u) / 4u;
+  const uint32_t gridX = (m.outputs + 3u) / 4u;
   if (m.isQ8()) {
     if (m.inputs % 32 != 0) throw std::invalid_argument("Q8 split3 matrix requires inputs % 32 == 0");
     requireBytes(m.values, uint64_t{m.inputs} * m.outputs, "Q8 split3 codes");

@@ -474,7 +474,7 @@ void multiRequestKernels(MetalBackend &backend) {
                                             "text_project_f32_r4", "text_project_f32_r5", "text_project_f32_r6",
                                             "text_project_f32_r7", "text_project_f32_r8"};
     for (uint32_t r = 1; r <= 8; ++r) {
-      const uint32_t gx = r <= 4 ? (outputs + 7) / 8 : (outputs + 3) / 4;
+      const uint32_t gx = (outputs + 3) / 4;
       CommandGraph g;
       g.add(kBf[r - 1], {x, w, yBf16}, TextProjectionParams{inputs, outputs, r}, {gx, 1, 1}, {128, 1, 1});
       g.add(kF32[r - 1], {x, w, yF32}, TextProjectionParams{inputs, outputs, r}, {gx, 1, 1}, {128, 1, 1});

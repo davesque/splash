@@ -197,14 +197,13 @@ adapter for this target.
 
 The target alternates gated delta products and sparse multi-query attention.
 After the first 2,048 positions each query selects up to 2,048 keys from
-its entire causal history. Target KV and index caches store block-scaled
-FP8 E4M3 codes with per-128-channel power-of-two scales, while predictor KV
-stays BF16. The routed experts use the original MXFP4 codes. By default
-(`--weights original`), the linear trunk stays in unquantized BF16; pass
-`--weights auto` to load the dense/GDP/attention/FFN trunk projections and
-target LM head as symmetric block-32 Q8_0 (~3.7 GiB lower memory and faster
-decode) while keeping embeddings, expert routers, indexer head weights, norms
-and vision encoder in BF16. `--expert-memory` (`auto`, `off`, or a size such as
+its entire causal history. Target and predictor KV and index caches store
+block-scaled FP8 E4M3 codes with per-128-channel power-of-two scales. The
+routed experts use the original MXFP4 codes. By default (`--weights original`),
+the linear trunk stays in unquantized BF16; pass `--weights auto` to load the
+embeddings, dense/GDP/attention/FFN trunk projections and target LM head as
+symmetric block-32 Q8_0 (~5.2 GiB lower memory and faster decode) while keeping
+expert routers, indexer head weights, norms and vision encoder in BF16. `--expert-memory` (`auto`, `off`, or a size such as
 `28G`) streams the 29 layers of routed MXFP4 experts from the consolidated
 safetensors or GGUF shards through an ARC GPU cache (overlapped with each
 layer's mixer and shared FFN via shortcut routing, with next-layer read-ahead

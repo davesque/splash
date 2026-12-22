@@ -1291,7 +1291,7 @@ kernel void sparse_mqa_reduce(device const float *partials [[buffer(0)]], device
   output[(ulong(row) * SPARSE_QUERY_HEADS + head) * SPARSE_MQA_WIDTH + tid] = bfloat(acc * (1.0f / sum));
 }
 
-// The predictor keeps unquantized keys and values. Its index is still FP8.
+// Unquantized BF16 KV store for non-FP8 sparse caches and tests.
 kernel void sparse_store(device const bfloat *x [[buffer(0)]], device bfloat *cache [[buffer(1)]],
                          device const uint *pages [[buffer(2)]], constant SparseRows &p [[buffer(3)]],
                          uint i [[thread_position_in_grid]]) {

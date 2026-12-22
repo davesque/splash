@@ -70,8 +70,10 @@ Inkling-2-Mini may still reason briefly. In Anthropic Messages, use `thinking`.
 ## Models
 
 [Mistral NemoChonk Nano Preview](docs/models.md#nemochonk-nano-preview) loads
-the original MXFP4 checkpoint and its built-in predictor. It serves one
-request at a time with up to 1,048,576 tokens shared by the prompt and reply.
+either the original MXFP4 checkpoint or `nemochonk` GGUF releases (such as
+`:UD-Q4_K_XL` and `:UD-Q8_K_XL`) with its built-in predictor. It serves up to
+eight concurrent requests (default 4) with up to 1,048,576 tokens shared by the
+prompt and reply.
 
 ```bash
 splash serve --model mistralai/NemoChonk-Nano-95B-A7B-Preview

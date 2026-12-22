@@ -260,74 +260,9 @@ struct ResidentDecoder::Sequence final {
     return score;
   }
 
-  // Build normalized sparse target distribution after temperature, topK, minP, topP.
-  std::vector<DistEntry> targetDistribution(std::span<const float> logits) const {
+  // Sort filtered candidates and apply topK, minP, topP, and normalization.
+  std::vector<DistEntry> finishDistribution(std::vector<DistEntry> candidates, double bestScore) const {
     const auto &p = sampling;
-    double bestScore = -INFINITY;
-    uint32_t bestId = 0;
-    for (uint32_t id = 0; id < logits.size(); ++id) {
-      if (!tokenAllowed(id)) continue;
-      const double score = adjustedScore(id, logits[id]);
-      if (score > bestScore) {
-        bestScore = score;
-        bestId = id;
-      }
-    }
-    if (!std::isfinite(bestScore)) return {};
-    const double cutoff = bestScore + p.temperature * std::log(std::max<double>(p.minP, 1e-8));
-    std::vector<DistEntry> candidates;
-    candidates.reserve(256);
-    for (uint32_t id = 0; id < logits.size(); ++id) {
-      if (!tokenAllowed(id)) continue;
-      const double score = adjustedScore(id, logits[id]);
-      if (score >= cutoff) candidates.push_back({id, score});
-    }
-    if (candidates.empty()) candidates.push_back({bestId, bestScore});
-    auto higher = [](DistEntry a, DistEntry b) { return a.prob == b.prob ? a.id < b.id : a.prob > b.prob; };
-    if (p.topK && p.topK < candidates.size()) {
-      std::partial_sort(candidates.begin(), candidates.begin() + p.topK, candidates.end(), higher);
-      candidates.resize(p.topK);
-    } else {
-      std::sort(candidates.begin(), candidates.end(), higher);
-    }
-    double total = 0;
-    std::vector<DistEntry> dist;
-    dist.reserve(candidates.size());
-    for (const auto &c : candidates) {
-      const double weight = std::exp((c.prob - bestScore) / p.temperature);
-      if (weight >= p.minP) {
-        total += weight;
-        dist.push_back({c.id, weight});
-      }
-    }
-    if (dist.empty()) return {{bestId, 1.0}};
-    double kept = 0;
-    size_t keepCount = 0;
-    const double topCutoff = total * p.topP;
-    for (size_t i = 0; i < dist.size(); ++i) {
-      kept += dist[i].prob;
-      keepCount = i + 1;
-      if (kept >= topCutoff) break;
-    }
-    dist.resize(keepCount);
-    const double inv = 1.0 / kept;
-    for (auto &e : dist) e.prob *= inv;
-    return dist;
-  }
-
-  // Fast target distribution using GPU-filtered candidates (falls back to full
-  // CPU scan if the candidate buffer overflowed).
-  std::vector<DistEntry> targetDistributionFast(const std::optional<NemoFilteredLogits> &filtered,
-                                                std::span<const float> fallbackLogits) const {
-    if (!filtered || filtered->overflow) return targetDistribution(fallbackLogits);
-    if (filtered->nonfinite) throw std::runtime_error("nonfinite target logits");
-    const double bestScore = filtered->maxVal;
-    if (!std::isfinite(bestScore)) return {};
-    const auto &p = sampling;
-    std::vector<DistEntry> candidates;
-    candidates.reserve(filtered->candidates.size());
-    for (const auto &c : filtered->candidates) candidates.push_back({c.id, double(c.score)});
-    if (candidates.empty()) return targetDistribution(fallbackLogits);
     auto higher = [](DistEntry a, DistEntry b) { return a.prob == b.prob ? a.id < b.id : a.prob > b.prob; };
     if (p.topK && p.topK < candidates.size()) {
       std::partial_sort(candidates.begin(), candidates.begin() + p.topK, candidates.end(), higher);
@@ -358,6 +293,46 @@ struct ResidentDecoder::Sequence final {
     const double inv = 1.0 / kept;
     for (auto &e : dist) e.prob *= inv;
     return dist;
+  }
+
+  // Build normalized sparse target distribution after temperature, topK, minP, topP.
+  std::vector<DistEntry> targetDistribution(std::span<const float> logits) const {
+    double bestScore = -INFINITY;
+    uint32_t bestId = 0;
+    for (uint32_t id = 0; id < logits.size(); ++id) {
+      if (!tokenAllowed(id)) continue;
+      const double score = adjustedScore(id, logits[id]);
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = id;
+      }
+    }
+    if (!std::isfinite(bestScore)) return {};
+    const double cutoff = bestScore + sampling.temperature * std::log(std::max<double>(sampling.minP, 1e-8));
+    std::vector<DistEntry> candidates;
+    candidates.reserve(256);
+    for (uint32_t id = 0; id < logits.size(); ++id) {
+      if (!tokenAllowed(id)) continue;
+      const double score = adjustedScore(id, logits[id]);
+      if (score >= cutoff) candidates.push_back({id, score});
+    }
+    if (candidates.empty()) candidates.push_back({bestId, bestScore});
+    return finishDistribution(std::move(candidates), bestScore);
+  }
+
+  // Fast target distribution using GPU-filtered candidates (falls back to full
+  // CPU scan if the candidate buffer overflowed).
+  std::vector<DistEntry> targetDistributionFast(const std::optional<NemoFilteredLogits> &filtered,
+                                                std::span<const float> fallbackLogits) const {
+    if (!filtered || filtered->overflow) return targetDistribution(fallbackLogits);
+    if (filtered->nonfinite) throw std::runtime_error("nonfinite target logits");
+    const double bestScore = filtered->maxVal;
+    if (!std::isfinite(bestScore)) return {};
+    std::vector<DistEntry> candidates;
+    candidates.reserve(filtered->candidates.size());
+    for (const auto &c : filtered->candidates) candidates.push_back({c.id, double(c.score)});
+    if (candidates.empty()) return targetDistribution(fallbackLogits);
+    return finishDistribution(std::move(candidates), bestScore);
   }
 
   std::optional<uint32_t> sampleFast(const std::optional<NemoFilteredLogits> &filtered,
@@ -407,27 +382,23 @@ struct ResidentDecoder::Sequence final {
     std::optional<uint32_t> token;
   };
 
-  VerifySampledResult verifySparseSampled(std::span<const float> targetLogits,
-                                          const std::optional<NemoFilteredLogits> &targetFiltered,
-                                          const NemoProposalDist &draft) {
+  template <typename QProb>
+  VerifySampledResult verifyProposalSampled(std::span<const float> targetLogits,
+                                            const std::optional<NemoFilteredLogits> &targetFiltered,
+                                            uint32_t proposal, QProb qProb) {
     const auto pDist = targetFiltered ? targetDistributionFast(targetFiltered, targetLogits)
                                       : targetDistribution(targetLogits);
     if (pDist.empty()) return {false, std::nullopt};
-    auto qProb = [&](uint32_t id) -> double {
-      for (size_t i = 0; i < draft.candidates.size(); ++i)
-        if (draft.candidates[i] == id) return std::max<double>(0.0, draft.probs[i]);
-      return 0.0;
-    };
     double pProp = 0.0;
     for (const auto &e : pDist) {
-      if (e.id == draft.token) {
+      if (e.id == proposal) {
         pProp = e.prob;
         break;
       }
     }
-    const double qProp = qProb(draft.token);
+    const double qProp = qProb(proposal);
     const double u = std::generate_canonical<double, 53>(random);
-    if (qProp > 0.0 && u * qProp <= pProp) return {true, draft.token};
+    if (qProp > 0.0 && u * qProp <= pProp) return {true, proposal};
     std::vector<DistEntry> residual;
     residual.reserve(pDist.size());
     double rTotal = 0.0;
@@ -446,34 +417,20 @@ struct ResidentDecoder::Sequence final {
     return {false, drawFrom(pDist)};
   }
 
+  VerifySampledResult verifySparseSampled(std::span<const float> targetLogits,
+                                          const std::optional<NemoFilteredLogits> &targetFiltered,
+                                          const NemoProposalDist &draft) {
+    return verifyProposalSampled(targetLogits, targetFiltered, draft.token, [&](uint32_t id) -> double {
+      for (size_t i = 0; i < draft.candidates.size(); ++i)
+        if (draft.candidates[i] == id) return std::max<double>(0.0, draft.probs[i]);
+      return 0.0;
+    });
+  }
+
   VerifySampledResult verifyLookupSampled(std::span<const float> targetLogits, uint32_t proposal,
-                                   const std::optional<NemoFilteredLogits> &targetFiltered) {
-    const auto pDist = targetFiltered ? targetDistributionFast(targetFiltered, targetLogits)
-                                      : targetDistribution(targetLogits);
-    if (pDist.empty()) return {false, std::nullopt};
-    double pProp = 0.0;
-    for (const auto &e : pDist) {
-      if (e.id == proposal) {
-        pProp = e.prob;
-        break;
-      }
-    }
-    const double u = std::generate_canonical<double, 53>(random);
-    if (u <= pProp) return {true, proposal};
-    std::vector<DistEntry> residual;
-    residual.reserve(pDist.size());
-    double rTotal = 0.0;
-    for (const auto &e : pDist) {
-      if (e.id == proposal) continue;
-      rTotal += e.prob;
-      residual.push_back(e);
-    }
-    if (rTotal > 0.0) {
-      const double inv = 1.0 / rTotal;
-      for (auto &e : residual) e.prob *= inv;
-      return {false, drawFrom(residual)};
-    }
-    return {false, drawFrom(pDist)};
+                                          const std::optional<NemoFilteredLogits> &targetFiltered) {
+    return verifyProposalSampled(targetLogits, targetFiltered, proposal,
+                                 [proposal](uint32_t id) -> double { return id == proposal ? 1.0 : 0.0; });
   }
 };
 

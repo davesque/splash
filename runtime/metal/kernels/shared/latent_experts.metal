@@ -59,35 +59,84 @@ inline float text_reduce(float sum, threadgroup float *partial, uint lane, uint 
   return result;
 }
 
-kernel void wide_read_norm(device const float *streams [[buffer(0)]], device const bfloat *read [[buffer(1)]],
+template<bool DoWrite, bool DoPair>
+inline void wide_rw_norm_impl(device float *streams, device const bfloat *update, device const bfloat *write,
+                              device const bfloat *retain, device const bfloat *read_a, device const bfloat *norm_a,
+                              device bfloat *out_a, device const bfloat *read_b, device const bfloat *norm_b,
+                              device bfloat *out_b, uint row, uint tid, uint lane, uint sg,
+                              threadgroup float *pa, threadgroup float *pb) {
+  float w0 = 0, w1 = 0, w2 = 0, k0 = 0, k1 = 0, k2 = 0;
+  if constexpr (DoWrite) {
+    w0 = 2.0f * text_sigmoid(float(write[0]));
+    w1 = 2.0f * text_sigmoid(float(write[1]));
+    w2 = 2.0f * text_sigmoid(float(write[2]));
+    k0 = 1.0f - 0.1f * text_sigmoid(-float(retain[0]));
+    k1 = 1.0f - 0.1f * text_sigmoid(-float(retain[1]));
+    k2 = 1.0f - 0.1f * text_sigmoid(-float(retain[2]));
+  }
+  const float ra0 = text_sigmoid(float(read_a[0])), ra1 = text_sigmoid(float(read_a[1])),
+              ra2 = text_sigmoid(float(read_a[2]));
+  const float rb0 = DoPair ? text_sigmoid(float(read_b[0])) : 0.0f;
+  const float rb1 = DoPair ? text_sigmoid(float(read_b[1])) : 0.0f;
+  const float rb2 = DoPair ? text_sigmoid(float(read_b[2])) : 0.0f;
+  constexpr uint kQuads = WIDE_WIDTH / 4u;
+  device float4 *s0 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 0u) * WIDE_WIDTH);
+  device float4 *s1 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 1u) * WIDE_WIDTH);
+  device float4 *s2 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 2u) * WIDE_WIDTH);
+  device const bfloat4 *u4 = DoWrite ? reinterpret_cast<device const bfloat4 *>(update + ulong(row) * WIDE_WIDTH) : nullptr;
+  device const bfloat4 *na4 = reinterpret_cast<device const bfloat4 *>(norm_a);
+  device const bfloat4 *nb4 = DoPair ? reinterpret_cast<device const bfloat4 *>(norm_b) : nullptr;
+  device bfloat4 *oa4 = reinterpret_cast<device bfloat4 *>(out_a + ulong(row) * WIDE_WIDTH);
+  device bfloat4 *ob4 = DoPair ? reinterpret_cast<device bfloat4 *>(out_b + ulong(row) * WIDE_WIDTH) : nullptr;
+  float4 va[kQuads / 256u], vb[kQuads / 256u];
+  float sqa = 0.0f, sqb = 0.0f;
+#pragma unroll
+  for (uint i = 0; i < kQuads / 256u; ++i) {
+    const uint q = i * 256u + tid;
+    float4 st0 = s0[q], st1 = s1[q], st2 = s2[q];
+    if constexpr (DoWrite) {
+      const float4 y = float4(u4[q]);
+      st0 = fma(st0, float4(k0), y * w0);
+      st1 = fma(st1, float4(k1), y * w1);
+      st2 = fma(st2, float4(k2), y * w2);
+      s0[q] = st0; s1[q] = st1; s2[q] = st2;
+    }
+    const float4 a = float4(bfloat4(ra0 * st0 + ra1 * st1 + ra2 * st2));
+    va[i] = a; sqa += dot(a, a);
+    if constexpr (DoPair) {
+      const float4 b = float4(bfloat4(rb0 * st0 + rb1 * st1 + rb2 * st2));
+      vb[i] = b; sqb += dot(b, b);
+    }
+  }
+  const float la = simd_sum(sqa);
+  const float lb = DoPair ? simd_sum(sqb) : 0.0f;
+  if (!lane) {
+    pa[sg] = la;
+    if constexpr (DoPair) pb[sg] = lb;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float sa = 0.0f, sb = 0.0f;
+  for (uint j = 0; j < 8u; ++j) {
+    sa += pa[j];
+    if constexpr (DoPair) sb += pb[j];
+  }
+  const float sca = rsqrt(sa / WIDE_WIDTH + 1e-5f);
+  const float scb = DoPair ? rsqrt(sb / WIDE_WIDTH + 1e-5f) : 0.0f;
+#pragma unroll
+  for (uint i = 0; i < kQuads / 256u; ++i) {
+    const uint q = i * 256u + tid;
+    oa4[q] = bfloat4(va[i] * sca * float4(na4[q]));
+    if constexpr (DoPair) ob4[q] = bfloat4(vb[i] * scb * float4(nb4[q]));
+  }
+}
+
+kernel void wide_read_norm(device float *streams [[buffer(0)]], device const bfloat *read [[buffer(1)]],
                            device const bfloat *norm [[buffer(2)]], device bfloat *x [[buffer(3)]],
                            uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float partial[8];
-  const float r0 = text_sigmoid(float(read[0]));
-  const float r1 = text_sigmoid(float(read[1]));
-  const float r2 = text_sigmoid(float(read[2]));
-  constexpr uint kQuads = WIDE_WIDTH / 4u; // 768
-  device const float4 *s0 = reinterpret_cast<device const float4 *>(streams + ulong(row * 3u + 0u) * WIDE_WIDTH);
-  device const float4 *s1 = reinterpret_cast<device const float4 *>(streams + ulong(row * 3u + 1u) * WIDE_WIDTH);
-  device const float4 *s2 = reinterpret_cast<device const float4 *>(streams + ulong(row * 3u + 2u) * WIDE_WIDTH);
-  device const bfloat4 *n4 = reinterpret_cast<device const bfloat4 *>(norm);
-  device bfloat4 *x4 = reinterpret_cast<device bfloat4 *>(x + ulong(row) * WIDE_WIDTH);
-  float4 values[kQuads / 256u];
-  float square = 0.0f;
-#pragma unroll
-  for (uint i = 0; i < kQuads / 256u; ++i) {
-    const uint q = i * 256u + tid;
-    const float4 v = float4(bfloat4(r0 * s0[q] + r1 * s1[q] + r2 * s2[q]));
-    values[i] = v;
-    square += dot(v, v);
-  }
-  const float scale = rsqrt(text_reduce(square, partial, lane, sg) / WIDE_WIDTH + 1e-5f);
-#pragma unroll
-  for (uint i = 0; i < kQuads / 256u; ++i) {
-    const uint q = i * 256u + tid;
-    x4[q] = bfloat4(values[i] * scale * float4(n4[q]));
-  }
+  threadgroup float pa[8];
+  wide_rw_norm_impl<false, false>(streams, nullptr, nullptr, nullptr, read, norm, x, nullptr, nullptr, nullptr,
+                                  row, tid, lane, sg, pa, nullptr);
 }
 
 kernel void wide_write(device float *streams [[buffer(0)]], device const bfloat *update [[buffer(1)]],
@@ -110,98 +159,28 @@ kernel void wide_write(device float *streams [[buffer(0)]], device const bfloat 
   s2[q] = fma(s2[q], float4(k2), y * w2);
 }
 
-// Fused dual wide-residual read + RMSNorm: reads the 3 FP32 streams once to emit
-// both shortcut and mixer/ffn inputs in one pass.
-kernel void wide_read_norm_pair(device const float *streams [[buffer(0)]], device const bfloat *read_a [[buffer(1)]],
+kernel void wide_read_norm_pair(device float *streams [[buffer(0)]], device const bfloat *read_a [[buffer(1)]],
                                 device const bfloat *norm_a [[buffer(2)]], device bfloat *out_a [[buffer(3)]],
                                 device const bfloat *read_b [[buffer(4)]], device const bfloat *norm_b [[buffer(5)]],
                                 device bfloat *out_b [[buffer(6)]], uint row [[threadgroup_position_in_grid]],
                                 uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                                 uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float pa[8], pb[8];
-  const float ra0 = text_sigmoid(float(read_a[0])), ra1 = text_sigmoid(float(read_a[1])),
-              ra2 = text_sigmoid(float(read_a[2]));
-  const float rb0 = text_sigmoid(float(read_b[0])), rb1 = text_sigmoid(float(read_b[1])),
-              rb2 = text_sigmoid(float(read_b[2]));
-  constexpr uint kQuads = WIDE_WIDTH / 4u;
-  device const float4 *s0 = reinterpret_cast<device const float4 *>(streams + ulong(row * 3u + 0u) * WIDE_WIDTH);
-  device const float4 *s1 = reinterpret_cast<device const float4 *>(streams + ulong(row * 3u + 1u) * WIDE_WIDTH);
-  device const float4 *s2 = reinterpret_cast<device const float4 *>(streams + ulong(row * 3u + 2u) * WIDE_WIDTH);
-  device const bfloat4 *na4 = reinterpret_cast<device const bfloat4 *>(norm_a);
-  device const bfloat4 *nb4 = reinterpret_cast<device const bfloat4 *>(norm_b);
-  device bfloat4 *oa4 = reinterpret_cast<device bfloat4 *>(out_a + ulong(row) * WIDE_WIDTH);
-  device bfloat4 *ob4 = reinterpret_cast<device bfloat4 *>(out_b + ulong(row) * WIDE_WIDTH);
-  float4 va[kQuads / 256u], vb[kQuads / 256u];
-  float sqa = 0.0f, sqb = 0.0f;
-#pragma unroll
-  for (uint i = 0; i < kQuads / 256u; ++i) {
-    const uint q = i * 256u + tid;
-    const float4 st0 = s0[q], st1 = s1[q], st2 = s2[q];
-    const float4 a = float4(bfloat4(ra0 * st0 + ra1 * st1 + ra2 * st2));
-    const float4 b = float4(bfloat4(rb0 * st0 + rb1 * st1 + rb2 * st2));
-    va[i] = a; sqa += dot(a, a);
-    vb[i] = b; sqb += dot(b, b);
-  }
-  const float la = simd_sum(sqa), lb = simd_sum(sqb);
-  if (!lane) { pa[sg] = la; pb[sg] = lb; }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float sa = 0.0f, sb = 0.0f;
-  for (uint j = 0; j < 8u; ++j) { sa += pa[j]; sb += pb[j]; }
-  const float sca = rsqrt(sa / WIDE_WIDTH + 1e-5f);
-  const float scb = rsqrt(sb / WIDE_WIDTH + 1e-5f);
-#pragma unroll
-  for (uint i = 0; i < kQuads / 256u; ++i) {
-    const uint q = i * 256u + tid;
-    oa4[q] = bfloat4(va[i] * sca * float4(na4[q]));
-    ob4[q] = bfloat4(vb[i] * scb * float4(nb4[q]));
-  }
+  wide_rw_norm_impl<false, true>(streams, nullptr, nullptr, nullptr, read_a, norm_a, out_a, read_b, norm_b, out_b,
+                                 row, tid, lane, sg, pa, pb);
 }
 
-// Fused wide-residual write + read + RMSNorm: updates the 3 FP32 streams and
-// computes the next normalized input directly from updated registers.
 kernel void wide_write_read_norm(device float *streams [[buffer(0)]], device const bfloat *update [[buffer(1)]],
                                  device const bfloat *write [[buffer(2)]], device const bfloat *retain [[buffer(3)]],
                                  device const bfloat *read [[buffer(4)]], device const bfloat *norm [[buffer(5)]],
                                  device bfloat *out [[buffer(6)]], uint row [[threadgroup_position_in_grid]],
                                  uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                                  uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float partial[8];
-  const float w0 = 2.0f * text_sigmoid(float(write[0])), w1 = 2.0f * text_sigmoid(float(write[1])),
-              w2 = 2.0f * text_sigmoid(float(write[2]));
-  const float k0 = 1.0f - 0.1f * text_sigmoid(-float(retain[0])), k1 = 1.0f - 0.1f * text_sigmoid(-float(retain[1])),
-              k2 = 1.0f - 0.1f * text_sigmoid(-float(retain[2]));
-  const float r0 = text_sigmoid(float(read[0])), r1 = text_sigmoid(float(read[1])), r2 = text_sigmoid(float(read[2]));
-  constexpr uint kQuads = WIDE_WIDTH / 4u;
-  device float4 *s0 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 0u) * WIDE_WIDTH);
-  device float4 *s1 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 1u) * WIDE_WIDTH);
-  device float4 *s2 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 2u) * WIDE_WIDTH);
-  device const bfloat4 *u4 = reinterpret_cast<device const bfloat4 *>(update + ulong(row) * WIDE_WIDTH);
-  device const bfloat4 *n4 = reinterpret_cast<device const bfloat4 *>(norm);
-  device bfloat4 *o4 = reinterpret_cast<device bfloat4 *>(out + ulong(row) * WIDE_WIDTH);
-  float4 values[kQuads / 256u];
-  float square = 0.0f;
-#pragma unroll
-  for (uint i = 0; i < kQuads / 256u; ++i) {
-    const uint q = i * 256u + tid;
-    const float4 y = float4(u4[q]);
-    const float4 st0 = fma(s0[q], float4(k0), y * w0);
-    const float4 st1 = fma(s1[q], float4(k1), y * w1);
-    const float4 st2 = fma(s2[q], float4(k2), y * w2);
-    s0[q] = st0; s1[q] = st1; s2[q] = st2;
-    const float4 v = float4(bfloat4(r0 * st0 + r1 * st1 + r2 * st2));
-    values[i] = v;
-    square += dot(v, v);
-  }
-  const float scale = rsqrt(text_reduce(square, partial, lane, sg) / WIDE_WIDTH + 1e-5f);
-#pragma unroll
-  for (uint i = 0; i < kQuads / 256u; ++i) {
-    const uint q = i * 256u + tid;
-    o4[q] = bfloat4(values[i] * scale * float4(n4[q]));
-  }
+  threadgroup float pa[8];
+  wide_rw_norm_impl<true, false>(streams, update, write, retain, read, norm, out, nullptr, nullptr, nullptr,
+                                 row, tid, lane, sg, pa, nullptr);
 }
 
-// Fused wide-residual write + dual read + RMSNorm: merges layer-end write with
-// next layer's shortcut and mixer/ffn reads (eliminates 2 full streams passes).
 kernel void wide_write_read_norm_pair(device float *streams [[buffer(0)]], device const bfloat *update [[buffer(1)]],
                                       device const bfloat *write [[buffer(2)]],
                                       device const bfloat *retain [[buffer(3)]],
@@ -214,51 +193,8 @@ kernel void wide_write_read_norm_pair(device float *streams [[buffer(0)]], devic
                                       uint lane [[thread_index_in_simdgroup]],
                                       uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float pa[8], pb[8];
-  const float w0 = 2.0f * text_sigmoid(float(write[0])), w1 = 2.0f * text_sigmoid(float(write[1])),
-              w2 = 2.0f * text_sigmoid(float(write[2]));
-  const float k0 = 1.0f - 0.1f * text_sigmoid(-float(retain[0])), k1 = 1.0f - 0.1f * text_sigmoid(-float(retain[1])),
-              k2 = 1.0f - 0.1f * text_sigmoid(-float(retain[2]));
-  const float ra0 = text_sigmoid(float(read_a[0])), ra1 = text_sigmoid(float(read_a[1])),
-              ra2 = text_sigmoid(float(read_a[2]));
-  const float rb0 = text_sigmoid(float(read_b[0])), rb1 = text_sigmoid(float(read_b[1])),
-              rb2 = text_sigmoid(float(read_b[2]));
-  constexpr uint kQuads = WIDE_WIDTH / 4u;
-  device float4 *s0 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 0u) * WIDE_WIDTH);
-  device float4 *s1 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 1u) * WIDE_WIDTH);
-  device float4 *s2 = reinterpret_cast<device float4 *>(streams + ulong(row * 3u + 2u) * WIDE_WIDTH);
-  device const bfloat4 *u4 = reinterpret_cast<device const bfloat4 *>(update + ulong(row) * WIDE_WIDTH);
-  device const bfloat4 *na4 = reinterpret_cast<device const bfloat4 *>(norm_a);
-  device const bfloat4 *nb4 = reinterpret_cast<device const bfloat4 *>(norm_b);
-  device bfloat4 *oa4 = reinterpret_cast<device bfloat4 *>(out_a + ulong(row) * WIDE_WIDTH);
-  device bfloat4 *ob4 = reinterpret_cast<device bfloat4 *>(out_b + ulong(row) * WIDE_WIDTH);
-  float4 va[kQuads / 256u], vb[kQuads / 256u];
-  float sqa = 0.0f, sqb = 0.0f;
-#pragma unroll
-  for (uint i = 0; i < kQuads / 256u; ++i) {
-    const uint q = i * 256u + tid;
-    const float4 y = float4(u4[q]);
-    const float4 st0 = fma(s0[q], float4(k0), y * w0);
-    const float4 st1 = fma(s1[q], float4(k1), y * w1);
-    const float4 st2 = fma(s2[q], float4(k2), y * w2);
-    s0[q] = st0; s1[q] = st1; s2[q] = st2;
-    const float4 a = float4(bfloat4(ra0 * st0 + ra1 * st1 + ra2 * st2));
-    const float4 b = float4(bfloat4(rb0 * st0 + rb1 * st1 + rb2 * st2));
-    va[i] = a; sqa += dot(a, a);
-    vb[i] = b; sqb += dot(b, b);
-  }
-  const float la = simd_sum(sqa), lb = simd_sum(sqb);
-  if (!lane) { pa[sg] = la; pb[sg] = lb; }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float sa = 0.0f, sb = 0.0f;
-  for (uint j = 0; j < 8u; ++j) { sa += pa[j]; sb += pb[j]; }
-  const float sca = rsqrt(sa / WIDE_WIDTH + 1e-5f);
-  const float scb = rsqrt(sb / WIDE_WIDTH + 1e-5f);
-#pragma unroll
-  for (uint i = 0; i < kQuads / 256u; ++i) {
-    const uint q = i * 256u + tid;
-    oa4[q] = bfloat4(va[i] * sca * float4(na4[q]));
-    ob4[q] = bfloat4(vb[i] * scb * float4(nb4[q]));
-  }
+  wide_rw_norm_impl<true, true>(streams, update, write, retain, read_a, norm_a, out_a, read_b, norm_b, out_b,
+                                row, tid, lane, sg, pa, pb);
 }
 
 kernel void clamped_squared_relu(device bfloat *x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
@@ -325,19 +261,33 @@ inline void latent_streamed_ptrs(device const uint *slot_table, constant ulong *
   scales = reinterpret_cast<device const uchar *>(base + (Up ? ulong(LATENT_W1_SCALES_OFF) : ulong(LATENT_W2_SCALES_OFF)));
 }
 
-// Dual-column MXFP4 GEMV for single-row decode: uses 32-bit chunks for Up
-// (inputs=768 -> 96 chunks, 100% 32-lane SIMD utilization) and 128-bit uint4
-// full-block loads for Down (inputs=4096 -> 128 blocks, 4x fewer loads/scales).
-template<bool Up>
-inline void latent_project(device const bfloat *x, device const uchar *expert_packed, device const uchar *expert_scales,
-                           device bfloat *out, uint2 group, uint lane, uint sg) {
+inline float4 decode_e2m1_lo(uint bits) {
+  return float4(e2m1_signed[bits & 15u], e2m1_signed[(bits >> 4) & 15u],
+                e2m1_signed[(bits >> 8) & 15u], e2m1_signed[(bits >> 12) & 15u]);
+}
+
+inline float4 decode_e2m1_hi(uint bits) {
+  return float4(e2m1_signed[(bits >> 16) & 15u], e2m1_signed[(bits >> 20) & 15u],
+                e2m1_signed[(bits >> 24) & 15u], e2m1_signed[(bits >> 28) & 15u]);
+}
+
+// Dual-column MXFP4 GEMV for single-row (Live=1) and multi-row decode (Live=1..4):
+// 32-bit chunks for Up (768 -> 96 chunks, 100% SIMD occupancy), 128-bit uint4
+// full-block loads for Down (4096 -> 128 blocks, factored e8m0 scale).
+template<bool Up, uint Live>
+inline void latent_mxfp4_gemv(device const bfloat *x, device const uchar *expert_packed,
+                              device const uchar *expert_scales, thread const uint (&routes)[Live], uint col0,
+                              device bfloat *out, uint lane) {
   constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
   constexpr uint outputs = Up ? LATENT_HIDDEN : LATENT_WIDTH;
-  const uint col0 = (group.x * 8u + sg) * 2u;
   const ulong row0 = ulong(col0);
-  const ulong input = ulong(Up ? group.y / LATENT_ROUTES : group.y) * inputs;
-  device const uint4 *x_quads = reinterpret_cast<device const uint4 *>(x + input);
-  float a0 = 0.0f, b0 = 0.0f;
+  device const uint4 *xs[Live];
+#pragma unroll
+  for (uint r = 0; r < Live; ++r)
+    xs[r] = reinterpret_cast<device const uint4 *>(x + ulong(Up ? routes[r] / LATENT_ROUTES : routes[r]) * inputs);
+  float a[Live], b[Live];
+#pragma unroll
+  for (uint r = 0; r < Live; ++r) { a[r] = 0.0f; b[r] = 0.0f; }
   if constexpr (Up) {
     constexpr uint chunks = inputs / 8u;
     device const uint *w0 = reinterpret_cast<device const uint *>(expert_packed + row0 * (inputs / 2u));
@@ -348,18 +298,15 @@ inline void latent_project(device const bfloat *x, device const uchar *expert_pa
       const uint bits0 = w0[j], bits1 = w1[j];
       const float sc0 = as_type<float>(uint(s0[j >> 2]) << 23);
       const float sc1 = as_type<float>(uint(s1[j >> 2]) << 23);
-      const uint4 xv = x_quads[j];
-      const float4 xa = float4(as_type<bfloat4>(xv.xy)), xb = float4(as_type<bfloat4>(xv.zw));
-      const float4 w0a = float4(e2m1_signed[bits0 & 15u], e2m1_signed[(bits0 >> 4) & 15u],
-                                e2m1_signed[(bits0 >> 8) & 15u], e2m1_signed[(bits0 >> 12) & 15u]);
-      const float4 w0b = float4(e2m1_signed[(bits0 >> 16) & 15u], e2m1_signed[(bits0 >> 20) & 15u],
-                                e2m1_signed[(bits0 >> 24) & 15u], e2m1_signed[(bits0 >> 28) & 15u]);
-      const float4 w1a = float4(e2m1_signed[bits1 & 15u], e2m1_signed[(bits1 >> 4) & 15u],
-                                e2m1_signed[(bits1 >> 8) & 15u], e2m1_signed[(bits1 >> 12) & 15u]);
-      const float4 w1b = float4(e2m1_signed[(bits1 >> 16) & 15u], e2m1_signed[(bits1 >> 20) & 15u],
-                                e2m1_signed[(bits1 >> 24) & 15u], e2m1_signed[(bits1 >> 28) & 15u]);
-      a0 += sc0 * (dot(xa, w0a) + dot(xb, w0b));
-      b0 += sc1 * (dot(xa, w1a) + dot(xb, w1b));
+      const float4 w0a = decode_e2m1_lo(bits0), w1a = decode_e2m1_lo(bits1);
+      const float4 w0b = decode_e2m1_hi(bits0), w1b = decode_e2m1_hi(bits1);
+#pragma unroll
+      for (uint r = 0; r < Live; ++r) {
+        const uint4 xv = xs[r][j];
+        const float4 xa = float4(as_type<bfloat4>(xv.xy)), xb = float4(as_type<bfloat4>(xv.zw));
+        a[r] += sc0 * (dot(xa, w0a) + dot(xb, w0b));
+        b[r] += sc1 * (dot(xa, w1a) + dot(xb, w1b));
+      }
     }
   } else {
     constexpr uint blocks = inputs / 32u;
@@ -371,33 +318,42 @@ inline void latent_project(device const bfloat *x, device const uchar *expert_pa
       const uint4 wq0 = w0[j], wq1 = w1[j];
       const float sc0 = as_type<float>(uint(s0[j]) << 23);
       const float sc1 = as_type<float>(uint(s1[j]) << 23);
-      float ba = 0.0f, bb = 0.0f;
+      float da[Live], db[Live];
+#pragma unroll
+      for (uint r = 0; r < Live; ++r) { da[r] = 0.0f; db[r] = 0.0f; }
 #pragma unroll
       for (uint q = 0; q < 4u; ++q) {
         const uint bits0 = wq0[q], bits1 = wq1[q];
-        const uint4 xv = x_quads[j * 4u + q];
-        const float4 xa = float4(as_type<bfloat4>(xv.xy)), xb = float4(as_type<bfloat4>(xv.zw));
-        const float4 w0a = float4(e2m1_signed[bits0 & 15u], e2m1_signed[(bits0 >> 4) & 15u],
-                                  e2m1_signed[(bits0 >> 8) & 15u], e2m1_signed[(bits0 >> 12) & 15u]);
-        const float4 w0b = float4(e2m1_signed[(bits0 >> 16) & 15u], e2m1_signed[(bits0 >> 20) & 15u],
-                                  e2m1_signed[(bits0 >> 24) & 15u], e2m1_signed[(bits0 >> 28) & 15u]);
-        const float4 w1a = float4(e2m1_signed[bits1 & 15u], e2m1_signed[(bits1 >> 4) & 15u],
-                                  e2m1_signed[(bits1 >> 8) & 15u], e2m1_signed[(bits1 >> 12) & 15u]);
-        const float4 w1b = float4(e2m1_signed[(bits1 >> 16) & 15u], e2m1_signed[(bits1 >> 20) & 15u],
-                                  e2m1_signed[(bits1 >> 24) & 15u], e2m1_signed[(bits1 >> 28) & 15u]);
-        ba += dot(xa, w0a) + dot(xb, w0b);
-        bb += dot(xa, w1a) + dot(xb, w1b);
+        const float4 w0a = decode_e2m1_lo(bits0), w1a = decode_e2m1_lo(bits1);
+        const float4 w0b = decode_e2m1_hi(bits0), w1b = decode_e2m1_hi(bits1);
+#pragma unroll
+        for (uint r = 0; r < Live; ++r) {
+          const uint4 xv = xs[r][j * 4u + q];
+          const float4 xa = float4(as_type<bfloat4>(xv.xy)), xb = float4(as_type<bfloat4>(xv.zw));
+          da[r] += dot(xa, w0a) + dot(xb, w0b);
+          db[r] += dot(xa, w1a) + dot(xb, w1b);
+        }
       }
-      a0 += ba * sc0;
-      b0 += bb * sc1;
+#pragma unroll
+      for (uint r = 0; r < Live; ++r) { a[r] += da[r] * sc0; b[r] += db[r] * sc1; }
     }
   }
-  const float va = simd_sum(a0), vb = simd_sum(b0);
-  if (!lane) {
-    const ulong dst = ulong(group.y) * outputs + col0;
-    out[dst]      = Up ? bfloat(clamped_square(float(bfloat(va)))) : bfloat(va);
-    out[dst + 1u] = Up ? bfloat(clamped_square(float(bfloat(vb)))) : bfloat(vb);
+#pragma unroll
+  for (uint r = 0; r < Live; ++r) {
+    const float va = simd_sum(a[r]), vb = simd_sum(b[r]);
+    if (!lane) {
+      const ulong dst = ulong(routes[r]) * outputs + col0;
+      out[dst]      = Up ? bfloat(clamped_square(float(bfloat(va)))) : bfloat(va);
+      out[dst + 1u] = Up ? bfloat(clamped_square(float(bfloat(vb)))) : bfloat(vb);
+    }
   }
+}
+
+template<bool Up>
+inline void latent_project(device const bfloat *x, device const uchar *expert_packed, device const uchar *expert_scales,
+                           device bfloat *out, uint2 group, uint lane, uint sg) {
+  const uint routes[1] = {group.y};
+  latent_mxfp4_gemv<Up, 1>(x, expert_packed, expert_scales, routes, (group.x * 8u + sg) * 2u, out, lane);
 }
 
 #define LATENT_PROJECT(name, up) \
@@ -423,155 +379,14 @@ kernel void name(device const bfloat *x [[buffer(0)]], device const uint *slot_t
 LATENT_PROJECT_STREAMED(latent_expand_streamed, true)
 LATENT_PROJECT_STREAMED(latent_contract_streamed, false)
 
-// Deduplicated dual-column MXFP4 GEMV for multi-row decode (2..127 rows):
-// 32-bit chunks for Up (768 -> 96 chunks, 100% SIMD occupancy), 128-bit uint4
-// full-block loads for Down (4096 -> 128 blocks, factored e8m0 scale).
 template<bool Up, uint Live>
 inline void latent_dedup_impl(device const bfloat *x, device const uchar *expert_packed,
                               device const uchar *expert_scales, device const uint *grouped_routes, uint start,
                               uint col0, device bfloat *out, uint lane) {
-  constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
-  constexpr uint outputs = Up ? LATENT_HIDDEN : LATENT_WIDTH;
-  const uint r0 = grouped_routes[start + 0u];
-  const uint r1 = Live > 1u ? grouped_routes[start + 1u] : r0;
-  const uint r2 = Live > 2u ? grouped_routes[start + 2u] : r0;
-  const uint r3 = Live > 3u ? grouped_routes[start + 3u] : r0;
-  const ulong row0 = ulong(col0);
-  device const uint4 *x0 = reinterpret_cast<device const uint4 *>(x + ulong(Up ? r0 / LATENT_ROUTES : r0) * inputs);
-  device const uint4 *x1 = reinterpret_cast<device const uint4 *>(x + ulong(Up ? r1 / LATENT_ROUTES : r1) * inputs);
-  device const uint4 *x2 = reinterpret_cast<device const uint4 *>(x + ulong(Up ? r2 / LATENT_ROUTES : r2) * inputs);
-  device const uint4 *x3 = reinterpret_cast<device const uint4 *>(x + ulong(Up ? r3 / LATENT_ROUTES : r3) * inputs);
-  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-  float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
-  if constexpr (Up) {
-    constexpr uint chunks = inputs / 8u;
-    device const uint *w0 = reinterpret_cast<device const uint *>(expert_packed + row0 * (inputs / 2u));
-    device const uint *w1 = reinterpret_cast<device const uint *>(expert_packed + (row0 + 1u) * (inputs / 2u));
-    device const uchar *s0 = expert_scales + row0 * (inputs / 32u);
-    device const uchar *s1 = expert_scales + (row0 + 1u) * (inputs / 32u);
-    for (uint j = lane; j < chunks; j += 32u) {
-      const uint bits0 = w0[j], bits1 = w1[j];
-      const float sc0 = as_type<float>(uint(s0[j >> 2]) << 23);
-      const float sc1 = as_type<float>(uint(s1[j >> 2]) << 23);
-      const float4 w0a = float4(e2m1_signed[bits0 & 15u], e2m1_signed[(bits0 >> 4) & 15u],
-                                e2m1_signed[(bits0 >> 8) & 15u], e2m1_signed[(bits0 >> 12) & 15u]);
-      const float4 w1a = float4(e2m1_signed[bits1 & 15u], e2m1_signed[(bits1 >> 4) & 15u],
-                                e2m1_signed[(bits1 >> 8) & 15u], e2m1_signed[(bits1 >> 12) & 15u]);
-      const uint4 xv0 = x0[j];
-      float d0a = dot(float4(as_type<bfloat4>(xv0.xy)), w0a);
-      float d0b = dot(float4(as_type<bfloat4>(xv0.xy)), w1a);
-      uint4 xv1 = xv0, xv2 = xv0, xv3 = xv0;
-      float d1a = 0.0f, d1b = 0.0f, d2a = 0.0f, d2b = 0.0f, d3a = 0.0f, d3b = 0.0f;
-      if constexpr (Live > 1u) {
-        xv1 = x1[j];
-        d1a = dot(float4(as_type<bfloat4>(xv1.xy)), w0a);
-        d1b = dot(float4(as_type<bfloat4>(xv1.xy)), w1a);
-      }
-      if constexpr (Live > 2u) {
-        xv2 = x2[j];
-        d2a = dot(float4(as_type<bfloat4>(xv2.xy)), w0a);
-        d2b = dot(float4(as_type<bfloat4>(xv2.xy)), w1a);
-      }
-      if constexpr (Live > 3u) {
-        xv3 = x3[j];
-        d3a = dot(float4(as_type<bfloat4>(xv3.xy)), w0a);
-        d3b = dot(float4(as_type<bfloat4>(xv3.xy)), w1a);
-      }
-      const float4 w0b = float4(e2m1_signed[(bits0 >> 16) & 15u], e2m1_signed[(bits0 >> 20) & 15u],
-                                e2m1_signed[(bits0 >> 24) & 15u], e2m1_signed[(bits0 >> 28) & 15u]);
-      const float4 w1b = float4(e2m1_signed[(bits1 >> 16) & 15u], e2m1_signed[(bits1 >> 20) & 15u],
-                                e2m1_signed[(bits1 >> 24) & 15u], e2m1_signed[(bits1 >> 28) & 15u]);
-      a0 += sc0 * (d0a + dot(float4(as_type<bfloat4>(xv0.zw)), w0b));
-      b0 += sc1 * (d0b + dot(float4(as_type<bfloat4>(xv0.zw)), w1b));
-      if constexpr (Live > 1u) {
-        a1 += sc0 * (d1a + dot(float4(as_type<bfloat4>(xv1.zw)), w0b));
-        b1 += sc1 * (d1b + dot(float4(as_type<bfloat4>(xv1.zw)), w1b));
-      }
-      if constexpr (Live > 2u) {
-        a2 += sc0 * (d2a + dot(float4(as_type<bfloat4>(xv2.zw)), w0b));
-        b2 += sc1 * (d2b + dot(float4(as_type<bfloat4>(xv2.zw)), w1b));
-      }
-      if constexpr (Live > 3u) {
-        a3 += sc0 * (d3a + dot(float4(as_type<bfloat4>(xv3.zw)), w0b));
-        b3 += sc1 * (d3b + dot(float4(as_type<bfloat4>(xv3.zw)), w1b));
-      }
-    }
-  } else {
-    constexpr uint blocks = inputs / 32u;
-    device const uint4 *w0 = reinterpret_cast<device const uint4 *>(expert_packed + row0 * (inputs / 2u));
-    device const uint4 *w1 = reinterpret_cast<device const uint4 *>(expert_packed + (row0 + 1u) * (inputs / 2u));
-    device const uchar *s0 = expert_scales + row0 * blocks;
-    device const uchar *s1 = expert_scales + (row0 + 1u) * blocks;
-    for (uint j = lane; j < blocks; j += 32u) {
-      const uint4 wq0 = w0[j], wq1 = w1[j];
-      const float sc0 = as_type<float>(uint(s0[j]) << 23);
-      const float sc1 = as_type<float>(uint(s1[j]) << 23);
-      float da0 = 0.0f, da1 = 0.0f, da2 = 0.0f, da3 = 0.0f;
-      float db0 = 0.0f, db1 = 0.0f, db2 = 0.0f, db3 = 0.0f;
+  uint routes[Live];
 #pragma unroll
-      for (uint q = 0; q < 4u; ++q) {
-        const uint bits0 = wq0[q], bits1 = wq1[q];
-        const uint xidx = j * 4u + q;
-        const float4 w0a = float4(e2m1_signed[bits0 & 15u], e2m1_signed[(bits0 >> 4) & 15u],
-                                  e2m1_signed[(bits0 >> 8) & 15u], e2m1_signed[(bits0 >> 12) & 15u]);
-        const float4 w1a = float4(e2m1_signed[bits1 & 15u], e2m1_signed[(bits1 >> 4) & 15u],
-                                  e2m1_signed[(bits1 >> 8) & 15u], e2m1_signed[(bits1 >> 12) & 15u]);
-        const uint4 xv0 = x0[xidx];
-        da0 += dot(float4(as_type<bfloat4>(xv0.xy)), w0a);
-        db0 += dot(float4(as_type<bfloat4>(xv0.xy)), w1a);
-        uint4 xv1 = xv0, xv2 = xv0, xv3 = xv0;
-        if constexpr (Live > 1u) {
-          xv1 = x1[xidx];
-          da1 += dot(float4(as_type<bfloat4>(xv1.xy)), w0a);
-          db1 += dot(float4(as_type<bfloat4>(xv1.xy)), w1a);
-        }
-        if constexpr (Live > 2u) {
-          xv2 = x2[xidx];
-          da2 += dot(float4(as_type<bfloat4>(xv2.xy)), w0a);
-          db2 += dot(float4(as_type<bfloat4>(xv2.xy)), w1a);
-        }
-        if constexpr (Live > 3u) {
-          xv3 = x3[xidx];
-          da3 += dot(float4(as_type<bfloat4>(xv3.xy)), w0a);
-          db3 += dot(float4(as_type<bfloat4>(xv3.xy)), w1a);
-        }
-        const float4 w0b = float4(e2m1_signed[(bits0 >> 16) & 15u], e2m1_signed[(bits0 >> 20) & 15u],
-                                  e2m1_signed[(bits0 >> 24) & 15u], e2m1_signed[(bits0 >> 28) & 15u]);
-        const float4 w1b = float4(e2m1_signed[(bits1 >> 16) & 15u], e2m1_signed[(bits1 >> 20) & 15u],
-                                  e2m1_signed[(bits1 >> 24) & 15u], e2m1_signed[(bits1 >> 28) & 15u]);
-        da0 += dot(float4(as_type<bfloat4>(xv0.zw)), w0b);
-        db0 += dot(float4(as_type<bfloat4>(xv0.zw)), w1b);
-        if constexpr (Live > 1u) {
-          da1 += dot(float4(as_type<bfloat4>(xv1.zw)), w0b);
-          db1 += dot(float4(as_type<bfloat4>(xv1.zw)), w1b);
-        }
-        if constexpr (Live > 2u) {
-          da2 += dot(float4(as_type<bfloat4>(xv2.zw)), w0b);
-          db2 += dot(float4(as_type<bfloat4>(xv2.zw)), w1b);
-        }
-        if constexpr (Live > 3u) {
-          da3 += dot(float4(as_type<bfloat4>(xv3.zw)), w0b);
-          db3 += dot(float4(as_type<bfloat4>(xv3.zw)), w1b);
-        }
-      }
-      a0 += da0 * sc0; b0 += db0 * sc1;
-      if constexpr (Live > 1u) { a1 += da1 * sc0; b1 += db1 * sc1; }
-      if constexpr (Live > 2u) { a2 += da2 * sc0; b2 += db2 * sc1; }
-      if constexpr (Live > 3u) { a3 += da3 * sc0; b3 += db3 * sc1; }
-    }
-  }
-  auto store_pair = [&](uint r, float a, float b) {
-    const float va = simd_sum(a), vb = simd_sum(b);
-    if (!lane) {
-      const ulong dst = ulong(r) * outputs + col0;
-      out[dst]      = Up ? bfloat(clamped_square(float(bfloat(va)))) : bfloat(va);
-      out[dst + 1u] = Up ? bfloat(clamped_square(float(bfloat(vb)))) : bfloat(vb);
-    }
-  };
-  store_pair(r0, a0, b0);
-  if constexpr (Live > 1u) store_pair(r1, a1, b1);
-  if constexpr (Live > 2u) store_pair(r2, a2, b2);
-  if constexpr (Live > 3u) store_pair(r3, a3, b3);
+  for (uint r = 0; r < Live; ++r) routes[r] = grouped_routes[start + r];
+  latent_mxfp4_gemv<Up, Live>(x, expert_packed, expert_scales, routes, col0, out, lane);
 }
 
 #define LATENT_DEDUP(name, up) \
