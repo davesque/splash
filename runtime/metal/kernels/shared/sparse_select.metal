@@ -513,162 +513,84 @@ inline void sparse_select_finalize_core(device const float *scores, device uint 
 
 } // namespace
 
-kernel void sparse_select_tokens(device const float *scores [[buffer(0)]],
-                                 device uint *positions [[buffer(1)]],
-                                 constant SparseSelectParams &p [[buffer(2)]],
-                                 uint row [[threadgroup_position_in_grid]],
-                                 uint tid [[thread_index_in_threadgroup]],
-                                 uint lane [[thread_index_in_simdgroup]],
-                                 uint group [[simdgroup_index_in_threadgroup]]) {
-  static_assert(SPARSE_SELECT_THREADS == 256);
-  threadgroup SparseSelectScratch scratch;
-  sparse_select(scores + ulong(row) * p.score_stride, positions + ulong(row) * p.top_k,
-                p.first_position + row + 1, p.top_k, scratch, tid, lane, group);
+#define SPARSE_SELECT_TOKENS(name, ParamsT, dst_row_expr, len_expr) \
+kernel void name(device const float *scores [[buffer(0)]], device uint *positions [[buffer(1)]], \
+                 constant ParamsT &p [[buffer(2)]], uint row [[threadgroup_position_in_grid]], \
+                 uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
+                 uint group [[simdgroup_index_in_threadgroup]]) { \
+  static_assert(SPARSE_SELECT_THREADS == 256); \
+  threadgroup SparseSelectScratch scratch; \
+  sparse_select(scores + ulong(row) * p.score_stride, positions + ulong(dst_row_expr) * p.top_k, \
+                len_expr, p.top_k, scratch, tid, lane, group); \
 }
+SPARSE_SELECT_TOKENS(sparse_select_tokens, SparseSelectParams, row, p.first_position + row + 1)
+SPARSE_SELECT_TOKENS(sparse_select_tokens_batch, SparseBatchSelectParams, p.dst_rows[row], p.lengths[row])
 
-kernel void sparse_select_tokens_batch(device const float *scores [[buffer(0)]],
-                                       device uint *positions [[buffer(1)]],
-                                       constant SparseBatchSelectParams &p [[buffer(2)]],
-                                       uint row [[threadgroup_position_in_grid]],
-                                       uint tid [[thread_index_in_threadgroup]],
-                                       uint lane [[thread_index_in_simdgroup]],
-                                       uint group [[simdgroup_index_in_threadgroup]]) {
-  threadgroup SparseSelectScratch scratch;
-  sparse_select(scores + ulong(row) * p.score_stride, positions + ulong(p.dst_rows[row]) * p.top_k,
-                p.lengths[row], p.top_k, scratch, tid, lane, group);
+#define SPARSE_SELECT_HIST(name, ParamsT, len_expr) \
+kernel void name(device const float *scores [[buffer(0)]], device uchar *scratch [[buffer(1)]], \
+                 constant ParamsT &p [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]], \
+                 uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
+  threadgroup atomic_uint hist[2][SPARSE_SELECT_BINS]; \
+  sparse_select_hist_core(scores, scratch, p.score_stride, p.shards, p.row_scratch_bytes, \
+                          len_expr, group.x, group.y, tid, lane, hist); \
 }
+SPARSE_SELECT_HIST(sparse_select_hist, SparseSelectParams, p.first_position + group.y + 1u)
+SPARSE_SELECT_HIST(sparse_select_hist_batch, SparseBatchSelectParams, p.lengths[group.y])
 
-kernel void sparse_select_hist(device const float *scores [[buffer(0)]],
-                               device uchar *scratch [[buffer(1)]],
-                               constant SparseSelectParams &p [[buffer(2)]],
-                               uint2 group [[threadgroup_position_in_grid]],
-                               uint tid [[thread_index_in_threadgroup]],
-                               uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup atomic_uint hist[2][SPARSE_SELECT_BINS];
-  sparse_select_hist_core(scores, scratch, p.score_stride, p.shards, p.row_scratch_bytes,
-                          p.first_position + group.y + 1u, group.x, group.y, tid, lane, hist);
+#define SPARSE_SELECT_THRESH(name, ParamsT) \
+kernel void name(device uchar *scratch [[buffer(0)]], constant ParamsT &p [[buffer(1)]], \
+                 uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+                 uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
+  threadgroup uint sg_sums[8]; \
+  sparse_select_thresh_core(scratch, p.top_k, p.shards, p.row_scratch_bytes, row, tid, lane, sg, sg_sums); \
 }
+SPARSE_SELECT_THRESH(sparse_select_thresh, SparseSelectParams)
+SPARSE_SELECT_THRESH(sparse_select_thresh_batch, SparseBatchSelectParams)
 
-kernel void sparse_select_hist_batch(device const float *scores [[buffer(0)]],
-                                     device uchar *scratch [[buffer(1)]],
-                                     constant SparseBatchSelectParams &p [[buffer(2)]],
-                                     uint2 group [[threadgroup_position_in_grid]],
-                                     uint tid [[thread_index_in_threadgroup]],
-                                     uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup atomic_uint hist[2][SPARSE_SELECT_BINS];
-  sparse_select_hist_core(scores, scratch, p.score_stride, p.shards, p.row_scratch_bytes,
-                          p.lengths[group.y], group.x, group.y, tid, lane, hist);
+#define SPARSE_SELECT_REFINE_HIST(name, ParamsT, len_expr) \
+kernel void name(device const float *scores [[buffer(0)]], device uchar *scratch [[buffer(1)]], \
+                 constant ParamsT &p [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]], \
+                 uint tid [[thread_index_in_threadgroup]]) { \
+  threadgroup atomic_uint hist[2][SPARSE_SELECT_BINS]; \
+  sparse_select_refine_hist_core(scores, scratch, p.score_stride, p.shards, p.row_scratch_bytes, \
+                                 len_expr, group.x, group.y, tid, hist); \
 }
+SPARSE_SELECT_REFINE_HIST(sparse_select_refine_hist, SparseSelectParams, p.first_position + group.y + 1u)
+SPARSE_SELECT_REFINE_HIST(sparse_select_refine_hist_batch, SparseBatchSelectParams, p.lengths[group.y])
 
-kernel void sparse_select_thresh(device uchar *scratch [[buffer(0)]],
-                                 constant SparseSelectParams &p [[buffer(1)]],
-                                 uint row [[threadgroup_position_in_grid]],
-                                 uint tid [[thread_index_in_threadgroup]],
-                                 uint lane [[thread_index_in_simdgroup]],
-                                 uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup uint sg_sums[8];
-  sparse_select_thresh_core(scratch, p.top_k, p.shards, p.row_scratch_bytes, row, tid, lane, sg, sg_sums);
+#define SPARSE_SELECT_REFINE_THRESH(name, ParamsT) \
+kernel void name(device uchar *scratch [[buffer(0)]], constant ParamsT &p [[buffer(1)]], \
+                 uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+                 uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
+  threadgroup uint sg_sums[8]; \
+  sparse_select_refine_thresh_core(scratch, p.shards, p.row_scratch_bytes, row, tid, lane, sg, sg_sums); \
 }
+SPARSE_SELECT_REFINE_THRESH(sparse_select_refine_thresh, SparseSelectParams)
+SPARSE_SELECT_REFINE_THRESH(sparse_select_refine_thresh_batch, SparseBatchSelectParams)
 
-kernel void sparse_select_thresh_batch(device uchar *scratch [[buffer(0)]],
-                                       constant SparseBatchSelectParams &p [[buffer(1)]],
-                                       uint row [[threadgroup_position_in_grid]],
-                                       uint tid [[thread_index_in_threadgroup]],
-                                       uint lane [[thread_index_in_simdgroup]],
-                                       uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup uint sg_sums[8];
-  sparse_select_thresh_core(scratch, p.top_k, p.shards, p.row_scratch_bytes, row, tid, lane, sg, sg_sums);
+#define SPARSE_SELECT_GATHER(name, ParamsT, len_expr, dst_row_expr) \
+kernel void name(device const float *scores [[buffer(0)]], device uint *positions [[buffer(1)]], \
+                 device uchar *scratch [[buffer(2)]], constant ParamsT &p [[buffer(3)]], \
+                 uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+                 uint lane [[thread_index_in_simdgroup]]) { \
+  sparse_select_gather_core(scores, positions, scratch, p.score_stride, p.top_k, p.shards, p.row_scratch_bytes, \
+                            len_expr, dst_row_expr, group.x, group.y, tid, lane); \
 }
+SPARSE_SELECT_GATHER(sparse_select_gather, SparseSelectParams, p.first_position + group.y + 1u, group.y)
+SPARSE_SELECT_GATHER(sparse_select_gather_batch, SparseBatchSelectParams, p.lengths[group.y], p.dst_rows[group.y])
 
-kernel void sparse_select_refine_hist(device const float *scores [[buffer(0)]],
-                                      device uchar *scratch [[buffer(1)]],
-                                      constant SparseSelectParams &p [[buffer(2)]],
-                                      uint2 group [[threadgroup_position_in_grid]],
-                                      uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup atomic_uint hist[2][SPARSE_SELECT_BINS];
-  sparse_select_refine_hist_core(scores, scratch, p.score_stride, p.shards, p.row_scratch_bytes,
-                                 p.first_position + group.y + 1u, group.x, group.y, tid, hist);
+#define SPARSE_SELECT_FINALIZE(name, ParamsT, len_expr, dst_row_expr) \
+kernel void name(device const float *scores [[buffer(0)]], device uint *positions [[buffer(1)]], \
+                 device uchar *scratch [[buffer(2)]], constant ParamsT &p [[buffer(3)]], \
+                 uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+                 uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
+  threadgroup SparseSelectScratch tg; \
+  threadgroup uint sort_buf[SPARSE_KEYS]; \
+  sparse_select_finalize_core(scores, positions, scratch, p.score_stride, p.top_k, p.shards, p.row_scratch_bytes, \
+                              len_expr, dst_row_expr, row, tid, lane, sg, tg, sort_buf); \
 }
-
-kernel void sparse_select_refine_hist_batch(device const float *scores [[buffer(0)]],
-                                            device uchar *scratch [[buffer(1)]],
-                                            constant SparseBatchSelectParams &p [[buffer(2)]],
-                                            uint2 group [[threadgroup_position_in_grid]],
-                                            uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup atomic_uint hist[2][SPARSE_SELECT_BINS];
-  sparse_select_refine_hist_core(scores, scratch, p.score_stride, p.shards, p.row_scratch_bytes,
-                                 p.lengths[group.y], group.x, group.y, tid, hist);
-}
-
-kernel void sparse_select_refine_thresh(device uchar *scratch [[buffer(0)]],
-                                        constant SparseSelectParams &p [[buffer(1)]],
-                                        uint row [[threadgroup_position_in_grid]],
-                                        uint tid [[thread_index_in_threadgroup]],
-                                        uint lane [[thread_index_in_simdgroup]],
-                                        uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup uint sg_sums[8];
-  sparse_select_refine_thresh_core(scratch, p.shards, p.row_scratch_bytes, row, tid, lane, sg, sg_sums);
-}
-
-kernel void sparse_select_refine_thresh_batch(device uchar *scratch [[buffer(0)]],
-                                              constant SparseBatchSelectParams &p [[buffer(1)]],
-                                              uint row [[threadgroup_position_in_grid]],
-                                              uint tid [[thread_index_in_threadgroup]],
-                                              uint lane [[thread_index_in_simdgroup]],
-                                              uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup uint sg_sums[8];
-  sparse_select_refine_thresh_core(scratch, p.shards, p.row_scratch_bytes, row, tid, lane, sg, sg_sums);
-}
-
-kernel void sparse_select_gather(device const float *scores [[buffer(0)]],
-                                 device uint *positions [[buffer(1)]],
-                                 device uchar *scratch [[buffer(2)]],
-                                 constant SparseSelectParams &p [[buffer(3)]],
-                                 uint2 group [[threadgroup_position_in_grid]],
-                                 uint tid [[thread_index_in_threadgroup]],
-                                 uint lane [[thread_index_in_simdgroup]]) {
-  sparse_select_gather_core(scores, positions, scratch, p.score_stride, p.top_k, p.shards, p.row_scratch_bytes,
-                            p.first_position + group.y + 1u, group.y, group.x, group.y, tid, lane);
-}
-
-kernel void sparse_select_gather_batch(device const float *scores [[buffer(0)]],
-                                       device uint *positions [[buffer(1)]],
-                                       device uchar *scratch [[buffer(2)]],
-                                       constant SparseBatchSelectParams &p [[buffer(3)]],
-                                       uint2 group [[threadgroup_position_in_grid]],
-                                       uint tid [[thread_index_in_threadgroup]],
-                                       uint lane [[thread_index_in_simdgroup]]) {
-  sparse_select_gather_core(scores, positions, scratch, p.score_stride, p.top_k, p.shards, p.row_scratch_bytes,
-                            p.lengths[group.y], p.dst_rows[group.y], group.x, group.y, tid, lane);
-}
-
-kernel void sparse_select_finalize(device const float *scores [[buffer(0)]],
-                                   device uint *positions [[buffer(1)]],
-                                   device uchar *scratch [[buffer(2)]],
-                                   constant SparseSelectParams &p [[buffer(3)]],
-                                   uint row [[threadgroup_position_in_grid]],
-                                   uint tid [[thread_index_in_threadgroup]],
-                                   uint lane [[thread_index_in_simdgroup]],
-                                   uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup SparseSelectScratch tg;
-  threadgroup uint sort_buf[SPARSE_KEYS];
-  sparse_select_finalize_core(scores, positions, scratch, p.score_stride, p.top_k, p.shards, p.row_scratch_bytes,
-                              p.first_position + row + 1u, row, row, tid, lane, sg, tg, sort_buf);
-}
-
-kernel void sparse_select_finalize_batch(device const float *scores [[buffer(0)]],
-                                         device uint *positions [[buffer(1)]],
-                                         device uchar *scratch [[buffer(2)]],
-                                         constant SparseBatchSelectParams &p [[buffer(3)]],
-                                         uint row [[threadgroup_position_in_grid]],
-                                         uint tid [[thread_index_in_threadgroup]],
-                                         uint lane [[thread_index_in_simdgroup]],
-                                         uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup SparseSelectScratch tg;
-  threadgroup uint sort_buf[SPARSE_KEYS];
-  sparse_select_finalize_core(scores, positions, scratch, p.score_stride, p.top_k, p.shards, p.row_scratch_bytes,
-                              p.lengths[row], p.dst_rows[row], row, tid, lane, sg, tg, sort_buf);
-}
+SPARSE_SELECT_FINALIZE(sparse_select_finalize, SparseSelectParams, p.first_position + row + 1u, row)
+SPARSE_SELECT_FINALIZE(sparse_select_finalize_batch, SparseBatchSelectParams, p.lengths[row], p.dst_rows[row])
 
 // FP8 E4M3FN with per-128-channel UE8M0 power-of-two scale.
 inline uchar encode_fp8_e4m3(float v) {
@@ -1278,117 +1200,72 @@ inline void sparse_mqa_core(device bfloat *query, device const uchar *keys, devi
   }
 }
 
-kernel void sparse_mqa_bf16(device bfloat *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
-                            device const uchar *values [[buffer(2)]], device const uint *positions [[buffer(3)]],
-                            device bfloat *output [[buffer(4)]], device const uint *pages [[buffer(5)]],
-                            constant SparseRows &p [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
-                            uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                            uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup SparseMqaTile tile;
-  sparse_mqa_core<false, false>(query, keys, nullptr, values, nullptr, positions, output, nullptr, nullptr, pages,
-                                p.first_position + group.y + 1u, 1u, p.slot_bias, group, tid, lane, sg, tile);
-}
+#define SPARSE_MQA_EXPAND(...) __VA_ARGS__
+#define DEFINE_SPARSE_MQA_BF16(NAME, SPLIT, OUT_PARAMS, OUT_ARGS, SPLITS_EXPR, TAIL_PARAMS, PAGES_EXPR, END_EXPR)     \
+  kernel void NAME(device bfloat *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],                        \
+                   device const uchar *values [[buffer(2)]], device const uint *positions [[buffer(3)]], OUT_PARAMS,  \
+                   TAIL_PARAMS, uint2 group [[threadgroup_position_in_grid]],                                         \
+                   uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],                 \
+                   uint sg [[simdgroup_index_in_threadgroup]]) {                                                      \
+    threadgroup SparseMqaTile tile;                                                                                   \
+    sparse_mqa_core<SPLIT, false>(query, keys, nullptr, values, nullptr, positions, OUT_ARGS, PAGES_EXPR, END_EXPR,   \
+                                  SPLITS_EXPR, p.slot_bias, group, tid, lane, sg, tile);                              \
+  }
 
-kernel void sparse_mqa_fp8(device bfloat *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
-                           device const uchar *key_scales [[buffer(2)]], device const uchar *values [[buffer(3)]],
-                           device const uchar *value_scales [[buffer(4)]], device const uint *positions [[buffer(5)]],
-                           device bfloat *output [[buffer(6)]], device const uint *pages [[buffer(7)]],
-                           constant SparseRows &p [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]],
-                           uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                           uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup SparseMqaTile tile;
-  sparse_mqa_core<false, true>(query, keys, key_scales, values, value_scales, positions, output, nullptr, nullptr,
-                               pages, p.first_position + group.y + 1u, 1u, p.slot_bias, group, tid, lane, sg, tile);
-}
+#define DEFINE_SPARSE_MQA_FP8(NAME, SPLIT, OUT_PARAMS, OUT_ARGS, SPLITS_EXPR, TAIL_PARAMS, PAGES_EXPR, END_EXPR)      \
+  kernel void NAME(device bfloat *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],                        \
+                   device const uchar *key_scales [[buffer(2)]], device const uchar *values [[buffer(3)]],            \
+                   device const uchar *value_scales [[buffer(4)]], device const uint *positions [[buffer(5)]],        \
+                   OUT_PARAMS, TAIL_PARAMS, uint2 group [[threadgroup_position_in_grid]],                             \
+                   uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],                 \
+                   uint sg [[simdgroup_index_in_threadgroup]]) {                                                      \
+    threadgroup SparseMqaTile tile;                                                                                   \
+    sparse_mqa_core<SPLIT, true>(query, keys, key_scales, values, value_scales, positions, OUT_ARGS, PAGES_EXPR,      \
+                                 END_EXPR, SPLITS_EXPR, p.slot_bias, group, tid, lane, sg, tile);                     \
+  }
 
-kernel void sparse_mqa_split_bf16(device bfloat *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
-                                  device const uchar *values [[buffer(2)]], device const uint *positions [[buffer(3)]],
-                                  device float *partials [[buffer(4)]], device float2 *meta [[buffer(5)]],
-                                  device const uint *pages [[buffer(6)]], constant SparseRows &p [[buffer(7)]],
-                                  uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                                  uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup SparseMqaTile tile;
-  sparse_mqa_core<true, false>(query, keys, nullptr, values, nullptr, positions, nullptr, partials, meta, pages,
-                               p.first_position + group.y + 1u, p.splits, p.slot_bias, group, tid, lane, sg, tile);
-}
+#define SPARSE_MQA_SINGLE_TAIL(B0, B1) device const uint *pages [[buffer(B0)]], constant SparseRows &p [[buffer(B1)]]
+#define SPARSE_MQA_BATCH_TAIL(B0, B1) constant SparseBatchRows &p [[buffer(B0)]], constant ulong *page_tables [[buffer(B1)]]
+#define SPARSE_MQA_BATCH_PAGES reinterpret_cast<device const uint *>(page_tables[p.row[group.y].page_table])
 
-kernel void sparse_mqa_split_fp8(device bfloat *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
-                                 device const uchar *key_scales [[buffer(2)]], device const uchar *values [[buffer(3)]],
-                                 device const uchar *value_scales [[buffer(4)]],
-                                 device const uint *positions [[buffer(5)]], device float *partials [[buffer(6)]],
-                                 device float2 *meta [[buffer(7)]], device const uint *pages [[buffer(8)]],
-                                 constant SparseRows &p [[buffer(9)]], uint2 group [[threadgroup_position_in_grid]],
-                                 uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                                 uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup SparseMqaTile tile;
-  sparse_mqa_core<true, true>(query, keys, key_scales, values, value_scales, positions, nullptr, partials, meta, pages,
-                              p.first_position + group.y + 1u, p.splits, p.slot_bias, group, tid, lane, sg, tile);
-}
+DEFINE_SPARSE_MQA_BF16(sparse_mqa_bf16, false, device bfloat *output [[buffer(4)]],
+                       SPARSE_MQA_EXPAND(output, nullptr, nullptr), 1u, SPARSE_MQA_SINGLE_TAIL(5, 6), pages,
+                       p.first_position + group.y + 1u)
+DEFINE_SPARSE_MQA_FP8(sparse_mqa_fp8, false, device bfloat *output [[buffer(6)]],
+                      SPARSE_MQA_EXPAND(output, nullptr, nullptr), 1u, SPARSE_MQA_SINGLE_TAIL(7, 8), pages,
+                      p.first_position + group.y + 1u)
+DEFINE_SPARSE_MQA_BF16(sparse_mqa_split_bf16, true,
+                       SPARSE_MQA_EXPAND(device float *partials [[buffer(4)]], device float2 *meta [[buffer(5)]]),
+                       SPARSE_MQA_EXPAND(nullptr, partials, meta), p.splits, SPARSE_MQA_SINGLE_TAIL(6, 7), pages,
+                       p.first_position + group.y + 1u)
+DEFINE_SPARSE_MQA_FP8(sparse_mqa_split_fp8, true,
+                      SPARSE_MQA_EXPAND(device float *partials [[buffer(6)]], device float2 *meta [[buffer(7)]]),
+                      SPARSE_MQA_EXPAND(nullptr, partials, meta), p.splits, SPARSE_MQA_SINGLE_TAIL(8, 9), pages,
+                      p.first_position + group.y + 1u)
 
 // Batched multi-lane MQA kernels: all active lanes' rows run in 1 dispatch
 // with per-row causal length and per-lane page table via address table.
-kernel void sparse_mqa_bf16_batch(device bfloat *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
-                                  device const uchar *values [[buffer(2)]], device const uint *positions [[buffer(3)]],
-                                  device bfloat *output [[buffer(4)]], constant SparseBatchRows &p [[buffer(5)]],
-                                  constant ulong *page_tables [[buffer(6)]],
-                                  uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                                  uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup SparseMqaTile tile;
-  const SparseRowMeta rm = p.row[group.y];
-  device const uint *pages = reinterpret_cast<device const uint *>(page_tables[rm.page_table]);
-  sparse_mqa_core<false, false>(query, keys, nullptr, values, nullptr, positions, output, nullptr, nullptr, pages,
-                                rm.position + 1u, 1u, p.slot_bias, group, tid, lane, sg, tile);
-}
+DEFINE_SPARSE_MQA_BF16(sparse_mqa_bf16_batch, false, device bfloat *output [[buffer(4)]],
+                       SPARSE_MQA_EXPAND(output, nullptr, nullptr), 1u, SPARSE_MQA_BATCH_TAIL(5, 6),
+                       SPARSE_MQA_BATCH_PAGES, p.row[group.y].position + 1u)
+DEFINE_SPARSE_MQA_FP8(sparse_mqa_fp8_batch, false, device bfloat *output [[buffer(6)]],
+                      SPARSE_MQA_EXPAND(output, nullptr, nullptr), 1u, SPARSE_MQA_BATCH_TAIL(7, 8),
+                      SPARSE_MQA_BATCH_PAGES, p.row[group.y].position + 1u)
+DEFINE_SPARSE_MQA_BF16(sparse_mqa_split_bf16_batch, true,
+                       SPARSE_MQA_EXPAND(device float *partials [[buffer(4)]], device float2 *meta [[buffer(5)]]),
+                       SPARSE_MQA_EXPAND(nullptr, partials, meta), p.splits, SPARSE_MQA_BATCH_TAIL(6, 7),
+                       SPARSE_MQA_BATCH_PAGES, p.row[group.y].position + 1u)
+DEFINE_SPARSE_MQA_FP8(sparse_mqa_split_fp8_batch, true,
+                      SPARSE_MQA_EXPAND(device float *partials [[buffer(6)]], device float2 *meta [[buffer(7)]]),
+                      SPARSE_MQA_EXPAND(nullptr, partials, meta), p.splits, SPARSE_MQA_BATCH_TAIL(8, 9),
+                      SPARSE_MQA_BATCH_PAGES, p.row[group.y].position + 1u)
 
-kernel void sparse_mqa_fp8_batch(device bfloat *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
-                                 device const uchar *key_scales [[buffer(2)]], device const uchar *values [[buffer(3)]],
-                                 device const uchar *value_scales [[buffer(4)]],
-                                 device const uint *positions [[buffer(5)]], device bfloat *output [[buffer(6)]],
-                                 constant SparseBatchRows &p [[buffer(7)]], constant ulong *page_tables [[buffer(8)]],
-                                 uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                                 uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup SparseMqaTile tile;
-  const SparseRowMeta rm = p.row[group.y];
-  device const uint *pages = reinterpret_cast<device const uint *>(page_tables[rm.page_table]);
-  sparse_mqa_core<false, true>(query, keys, key_scales, values, value_scales, positions, output, nullptr, nullptr,
-                               pages, rm.position + 1u, 1u, p.slot_bias, group, tid, lane, sg, tile);
-}
-
-kernel void sparse_mqa_split_bf16_batch(device bfloat *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
-                                        device const uchar *values [[buffer(2)]],
-                                        device const uint *positions [[buffer(3)]],
-                                        device float *partials [[buffer(4)]], device float2 *meta [[buffer(5)]],
-                                        constant SparseBatchRows &p [[buffer(6)]],
-                                        constant ulong *page_tables [[buffer(7)]],
-                                        uint2 group [[threadgroup_position_in_grid]],
-                                        uint tid [[thread_index_in_threadgroup]],
-                                        uint lane [[thread_index_in_simdgroup]],
-                                        uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup SparseMqaTile tile;
-  const SparseRowMeta rm = p.row[group.y];
-  device const uint *pages = reinterpret_cast<device const uint *>(page_tables[rm.page_table]);
-  sparse_mqa_core<true, false>(query, keys, nullptr, values, nullptr, positions, nullptr, partials, meta, pages,
-                               rm.position + 1u, p.splits, p.slot_bias, group, tid, lane, sg, tile);
-}
-
-kernel void sparse_mqa_split_fp8_batch(device bfloat *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
-                                       device const uchar *key_scales [[buffer(2)]],
-                                       device const uchar *values [[buffer(3)]],
-                                       device const uchar *value_scales [[buffer(4)]],
-                                       device const uint *positions [[buffer(5)]],
-                                       device float *partials [[buffer(6)]], device float2 *meta [[buffer(7)]],
-                                       constant SparseBatchRows &p [[buffer(8)]],
-                                       constant ulong *page_tables [[buffer(9)]],
-                                       uint2 group [[threadgroup_position_in_grid]],
-                                       uint tid [[thread_index_in_threadgroup]],
-                                       uint lane [[thread_index_in_simdgroup]],
-                                       uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup SparseMqaTile tile;
-  const SparseRowMeta rm = p.row[group.y];
-  device const uint *pages = reinterpret_cast<device const uint *>(page_tables[rm.page_table]);
-  sparse_mqa_core<true, true>(query, keys, key_scales, values, value_scales, positions, nullptr, partials, meta, pages,
-                              rm.position + 1u, p.splits, p.slot_bias, group, tid, lane, sg, tile);
-}
+#undef SPARSE_MQA_BATCH_PAGES
+#undef SPARSE_MQA_BATCH_TAIL
+#undef SPARSE_MQA_SINGLE_TAIL
+#undef DEFINE_SPARSE_MQA_FP8
+#undef DEFINE_SPARSE_MQA_BF16
+#undef SPARSE_MQA_EXPAND
 
 kernel void sparse_mqa_reduce(device const float *partials [[buffer(0)]], device const float2 *meta [[buffer(1)]],
                               device bfloat *output [[buffer(2)]], constant SparseRows &p [[buffer(3)]],
