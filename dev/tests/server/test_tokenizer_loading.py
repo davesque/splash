@@ -1,6 +1,5 @@
-"""The tokenizer of an installation's folder as the server loads it
-(server/tokenization.py load_tokenizer): the folder's own pre-tokenizer,
-whatever transformers makes of the configuration beside it."""
+"""An installation's tokenizer as the server loads it: with the folder's own
+pre-tokenizer."""
 
 import json
 import tempfile
@@ -24,9 +23,8 @@ def pre_tokenizer(tokenizer):
 class TokenizerLoadingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        """A GGUF installation's tokenizer folder, as the installer derives
-        it from a header of Qwen's vocabulary size: the tokenizer's files
-        and the configuration, which states no transformers_version."""
+        """A GGUF installation's folder, whose configuration states no
+        transformers_version."""
         cls.scratch = tempfile.TemporaryDirectory(prefix="splash-test-tokenizer-")
         cls.addClassCleanup(cls.scratch.cleanup)
         root = Path(cls.scratch.name)
@@ -51,9 +49,8 @@ class TokenizerLoadingTests(unittest.TestCase):
         self.assertEqual(self.derived["pretokenizers"][0]["type"], "Split")
 
     def test_the_load_keeps_transformers_from_repairing_the_folder_s_pattern(self):
-        # transformers takes such a folder for a Mistral tokenizer's. Left
-        # unsaid, it warns that the tokenizer wants its repair and changes
-        # nothing; asked, it sets Mistral's pattern in place of the folder's.
+        # transformers takes it for a Mistral tokenizer's: asked, it sets Mistral's
+        # pattern.
         options = {"local_files_only": True, "trust_remote_code": False}
         with self.assertLogs("transformers", level="WARNING") as logs:
             unsaid = AutoTokenizer.from_pretrained(self.folder, **options)
@@ -80,6 +77,31 @@ class TokenizerLoadingTests(unittest.TestCase):
         with self.assertNoLogs("transformers", level="WARNING"):
             report = chat_templates.tokenizer_reasoning(self.folder, QWEN)
         self.assertEqual(set(report), {"thinks", "efforts", "default"})
+
+    def test_a_folder_without_tokenizer_config_loads_from_tokenizer_json(self):
+        with tempfile.TemporaryDirectory(prefix="splash-test-no-tokcfg-") as tmp:
+            folder = Path(tmp)
+            tok_data = json.loads((self.folder / "tokenizer.json").read_text())
+            eos = tok_data["added_tokens"][0]
+            (folder / "tokenizer.json").write_text(json.dumps(tok_data))
+            (folder / "config.json").write_text(
+                json.dumps(
+                    {
+                        "model_type": "neutrino2",
+                        "max_position_embeddings": 262144,
+                        "eos_token_id": eos["id"],
+                    }
+                )
+            )
+            (folder / "chat_template.jinja").write_text("{{ messages }}")
+
+            with self.assertNoLogs("transformers", level="WARNING"):
+                tokenizer = load_tokenizer(folder)
+
+            self.assertEqual(pre_tokenizer(tokenizer), self.derived)
+            self.assertEqual(tokenizer.chat_template, "{{ messages }}")
+            self.assertEqual(tokenizer.model_max_length, 262144)
+            self.assertEqual(tokenizer.eos_token, eos["content"])
 
 
 if __name__ == "__main__":
