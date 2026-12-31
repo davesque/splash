@@ -50,7 +50,7 @@ uint64_t Fv51Scratch::requiredBytes(uint32_t maxRows) noexcept {
          pageAlign(r * kEoraRank * sizeof(float)) +
          pageAlign(r * kRoutesPerToken * kHidden * sizeof(float)) +
          pageAlign((r * kRoutesPerToken + 128ull) * kIntermediate * sizeof(uint16_t)) +
-         pageAlign((4ull + r * kRoutesPerToken * 4ull) * 4ull * sizeof(uint32_t)) +
+         pageAlign((3ull + r * kRoutesPerToken * 3ull) * 4ull * sizeof(uint32_t)) +
          pageAlign(r * kRoutesPerToken * sizeof(uint32_t)) +
          pageAlign(16ull);
 }
@@ -68,7 +68,7 @@ Fv51Scratch Fv51Scratch::allocate(metal::MetalBackend &backend, uint32_t maxRows
                                    "fv51.moe_gu");
   s.moeDnRot = backend.allocateBuffer((r * kRoutesPerToken + 128ull) * kIntermediate * sizeof(uint16_t),
                                       metal::BufferStorage::Private, "fv51.moe_dn_rot");
-  s.moeTiles = backend.allocateBuffer((4ull + r * kRoutesPerToken * 4ull) * 4ull * sizeof(uint32_t),
+  s.moeTiles = backend.allocateBuffer((3ull + r * kRoutesPerToken * 3ull) * 4ull * sizeof(uint32_t),
                                       metal::BufferStorage::Private, "fv51.moe_tiles");
   s.moeSortedRoutes = backend.allocateBuffer(r * kRoutesPerToken * sizeof(uint32_t),
                                              metal::BufferStorage::Private, "fv51.moe_sorted_routes");

@@ -1,100 +1,9 @@
 #include <metal_stdlib>
 using namespace metal;
-#include "metal/abi/Fv51.h"
+#include "metal/kernels/common/fv51.h"
 #include "metal/kernels/common/message_gate.h"
-#include "metal/kernels/common/softcapped_swiglu.h"
 
 namespace {
-
-constant constexpr half kNf4H[16] = {
-    -2.73242h, -2.06836h, -1.61816h, -1.25586h, -0.942382h, -0.656738h, -0.387939h, -0.128418h,
-     0.128418h, 0.387939h, 0.656738h, 0.942382h, 1.25586h,   1.61816h,   2.06836h,   2.73242h,
-};
-
-constant constexpr half kNf3H[8] = {
-    -2.15234h, -1.34375h, -0.755859h, -0.245117h, 0.245117h, 0.755859h, 1.34375h, 2.15234h,
-};
-
-constant constexpr half kNf5H[32] = {
-    -3.26172h, -2.69141h, -2.31836h, -2.02930h, -1.78809h, -1.57715h, -1.38770h, -1.21289h,
-    -1.04980h, -0.895507h, -0.748046h, -0.605469h, -0.467285h, -0.331787h, -0.198364h, -0.065979h,
-     0.065979h, 0.198364h, 0.331787h, 0.467285h, 0.605469h, 0.748046h, 0.895507h, 1.04980h,
-     1.21289h,  1.38770h,  1.57715h,  1.78809h,  2.02930h,  2.31836h,  2.69141h,  3.26172h,
-};
-
-// Pairwise LUTs cut lookup count & shift/mask ALU 2x on ALU-bound NF3/NF4/NF5 kernels.
-#define NF4_PAIR_ROW(h) \
-  half2(kNf4H[0], kNf4H[h]),  half2(kNf4H[1], kNf4H[h]),  half2(kNf4H[2], kNf4H[h]),  half2(kNf4H[3], kNf4H[h]),  \
-  half2(kNf4H[4], kNf4H[h]),  half2(kNf4H[5], kNf4H[h]),  half2(kNf4H[6], kNf4H[h]),  half2(kNf4H[7], kNf4H[h]),  \
-  half2(kNf4H[8], kNf4H[h]),  half2(kNf4H[9], kNf4H[h]),  half2(kNf4H[10], kNf4H[h]), half2(kNf4H[11], kNf4H[h]), \
-  half2(kNf4H[12], kNf4H[h]), half2(kNf4H[13], kNf4H[h]), half2(kNf4H[14], kNf4H[h]), half2(kNf4H[15], kNf4H[h])
-
-constant constexpr half2 kNf4H2[256] = {
-    NF4_PAIR_ROW(0),  NF4_PAIR_ROW(1),  NF4_PAIR_ROW(2),  NF4_PAIR_ROW(3),
-    NF4_PAIR_ROW(4),  NF4_PAIR_ROW(5),  NF4_PAIR_ROW(6),  NF4_PAIR_ROW(7),
-    NF4_PAIR_ROW(8),  NF4_PAIR_ROW(9),  NF4_PAIR_ROW(10), NF4_PAIR_ROW(11),
-    NF4_PAIR_ROW(12), NF4_PAIR_ROW(13), NF4_PAIR_ROW(14), NF4_PAIR_ROW(15),
-};
-#undef NF4_PAIR_ROW
-
-#define NF3_PAIR_ROW(h) \
-  half2(kNf3H[0], kNf3H[h]), half2(kNf3H[1], kNf3H[h]), half2(kNf3H[2], kNf3H[h]), half2(kNf3H[3], kNf3H[h]), \
-  half2(kNf3H[4], kNf3H[h]), half2(kNf3H[5], kNf3H[h]), half2(kNf3H[6], kNf3H[h]), half2(kNf3H[7], kNf3H[h])
-
-constant constexpr half2 kNf3H2[64] = {
-    NF3_PAIR_ROW(0), NF3_PAIR_ROW(1), NF3_PAIR_ROW(2), NF3_PAIR_ROW(3),
-    NF3_PAIR_ROW(4), NF3_PAIR_ROW(5), NF3_PAIR_ROW(6), NF3_PAIR_ROW(7),
-};
-#undef NF3_PAIR_ROW
-
-
-__attribute__((always_inline)) inline half2 nf3_pair(uint l4, uint h2) {
-  return kNf3H2[(l4 & 3u) | ((h2 << 2) & 4u) | ((l4 << 1) & 24u) | ((h2 << 4) & 32u)];
-}
-
-
-__attribute__((always_inline)) inline void nf3_decode16_pl(uint lw, uint hw,
-                                                           thread half4 &w0, thread half4 &w1,
-                                                           thread half4 &w2, thread half4 &w3) {
-  w0 = half4(nf3_pair(lw, hw),             nf3_pair(lw >> 4, hw >> 2));
-  w1 = half4(nf3_pair(lw >> 8, hw >> 4),   nf3_pair(lw >> 12, hw >> 6));
-  w2 = half4(nf3_pair(lw >> 16, hw >> 8),  nf3_pair(lw >> 20, hw >> 10));
-  w3 = half4(nf3_pair(lw >> 24, hw >> 12), nf3_pair(lw >> 28, hw >> 14));
-}
-
-inline float4 nf4_g128_range_4r_pl(const device uint4 *pay, const device half *sc,
-                                   const constant half4 *xr0, const constant half4 *xr1,
-                                   const constant half4 *xr2, const constant half4 *xr3,
-                                   uint row_blk, uint lane, uint groups, uint g0, uint g1) {
-  float4 acc = float4(0.0f);
-  for (uint g = g0; g < g1; ++g) {
-    ulong idx_g = ulong(row_blk) * ulong(groups) + ulong(g);
-    float scale = float(sc[idx_g * 32ul + ulong(lane)]);
-    const device uint4 *wp = pay + idx_g * 128ul + ulong(lane);
-    half4 a0 = half4(0.0h), a1 = half4(0.0h), a2 = half4(0.0h), a3 = half4(0.0h);
-    uint xb = g * 32u;
-    for (uint k = 0u; k < 4u; ++k) {
-      uint4 w = wp[k * 32u];
-      uint xk = xb + k * 8u;
-      auto do_u32 = [&](uint word, uint off) __attribute__((always_inline)) {
-        half4 w0 = half4(kNf4H2[word & 255u], kNf4H2[(word >> 8) & 255u]);
-        half4 w1 = half4(kNf4H2[(word >> 16) & 255u], kNf4H2[word >> 24]);
-        uint x = xk + off;
-        a0 = fma(w0, xr0[x], a0); a0 = fma(w1, xr0[x + 1u], a0);
-        a1 = fma(w0, xr1[x], a1); a1 = fma(w1, xr1[x + 1u], a1);
-        a2 = fma(w0, xr2[x], a2); a2 = fma(w1, xr2[x + 1u], a2);
-        a3 = fma(w0, xr3[x], a3); a3 = fma(w1, xr3[x + 1u], a3);
-      };
-      do_u32(w.x, 0u); do_u32(w.y, 2u); do_u32(w.z, 4u); do_u32(w.w, 6u);
-    }
-    float4 s0 = float4(a0), s1 = float4(a1), s2 = float4(a2), s3 = float4(a3);
-    acc = fma(float4(s0.x + s0.y + s0.z + s0.w, s1.x + s1.y + s1.z + s1.w,
-                     s2.x + s2.y + s2.z + s2.w, s3.x + s3.y + s3.z + s3.w),
-              float4(scale), acc);
-  }
-  return acc;
-}
-
 
 constant constexpr float kEmbedNf4F[16] = {
     -2.7325895f, -2.0690172f, -1.6180464f, -1.2562312f, -0.9423405f, -0.6567591f, -0.3880483f, -0.1283950f,
@@ -105,226 +14,7 @@ constant constexpr float kEmbedNf3F[8] = {
     -2.1519456f, -1.3439093f, -0.7560053f, -0.2450942f, 0.2450942f, 0.7560053f, 1.3439093f, 2.1519456f,
 };
 
-constant constexpr float kTrellisScale = 8.0f / 9.0f;
 constant constexpr float kEmbedTailScale = 1.0f / 36.0f;
-constant constexpr float kInvSqrt128 = 0.08838834764831845f;
-constant constexpr float kInvSqrt8 = 0.35355339059327373f;
-
-inline float fwht32_lane(float v, uint lane) {
-  for (ushort s = 1; s < 32; s <<= 1) {
-    float other = simd_shuffle_xor(v, s);
-    v = ((lane & s) == 0u) ? (v + other) : (other - v);
-  }
-  return v;
-}
-
-inline float fwht128_tg(float v, uint sg, uint lane, threadgroup float buf[4][32]) {
-  v = fwht32_lane(v, lane);
-  buf[sg][lane] = v;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float v0 = buf[0][lane], v1 = buf[1][lane], v2 = buf[2][lane], v3 = buf[3][lane];
-  float a0 = v0 + v1, a1 = v0 - v1, a2 = v2 + v3, a3 = v2 - v3;
-  float r = (sg == 0u) ? (a0 + a2) : (sg == 1u) ? (a1 + a3) : (sg == 2u) ? (a0 - a2) : (a1 - a3);
-  return r * kInvSqrt128;
-}
-
-inline float fwht256_tg(float v, uint sg, uint lane, threadgroup float buf[8][32]) {
-  v = fwht32_lane(v, lane);
-  buf[sg][lane] = v;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float x0 = buf[0][lane], x1 = buf[1][lane], x2 = buf[2][lane], x3 = buf[3][lane];
-  float x4 = buf[4][lane], x5 = buf[5][lane], x6 = buf[6][lane], x7 = buf[7][lane];
-  float a0 = x0 + x1, a1 = x0 - x1, a2 = x2 + x3, a3 = x2 - x3;
-  float a4 = x4 + x5, a5 = x4 - x5, a6 = x6 + x7, a7 = x6 - x7;
-  float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
-  float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
-  float r;
-  switch (sg) {
-  case 0u: r = b0 + b4; break;
-  case 1u: r = b1 + b5; break;
-  case 2u: r = b2 + b6; break;
-  case 3u: r = b3 + b7; break;
-  case 4u: r = b0 - b4; break;
-  case 5u: r = b1 - b5; break;
-  case 6u: r = b2 - b6; break;
-  default: r = b3 - b7; break;
-  }
-  return r * 0.0625f;
-}
-
-// 4-step trellis hash: maps 4 state indices to 128 KB codebook indices and returns sign bits in h0.
-__attribute__((always_inline)) inline ushort4 trellis_hash4(ushort4 s0, thread ushort4 &h0) {
-  h0 = (s0 ^ (s0 >> 8)) * ushort4(34997u);
-  h0 = (h0 ^ (h0 >> 7)) * ushort4(56109u);
-  ushort4 u0 = h0 ^ (h0 >> 9);
-  return (u0 & ushort4(0x0FFFu)) | ((u0 >> 2) & ushort4(0x3000u));
-}
-
-
-// 1-row 4-step trellis decode; sign-flips x so the ALU overlaps with L2 codebook loads.
-template <typename Acc4, typename XPtr, typename CbPtr>
-__attribute__((always_inline)) inline void trellis_acc4(thread Acc4 &acc0, thread Acc4 &acc1, ushort4 s0,
-                                                        XPtr x_chunk, CbPtr cb128k, uint x_base) {
-  ushort4 h0;
-  ushort4 i0 = trellis_hash4(s0, h0);
-
-  half4 w0 = cb128k[i0.x], w1 = cb128k[i0.y], w2 = cb128k[i0.z], w3 = cb128k[i0.w];
-  half4 x0 = x_chunk[x_base + 0u], x1 = x_chunk[x_base + 1u], x2 = x_chunk[x_base + 2u], x3 = x_chunk[x_base + 3u];
-  x0 = as_type<half4>(as_type<ushort4>(x0) ^ ushort4(0u, 0u, (h0.x & 0x1000u) << 3, (h0.x & 0x2000u) << 2));
-  x1 = as_type<half4>(as_type<ushort4>(x1) ^ ushort4(0u, 0u, (h0.y & 0x1000u) << 3, (h0.y & 0x2000u) << 2));
-  x2 = as_type<half4>(as_type<ushort4>(x2) ^ ushort4(0u, 0u, (h0.z & 0x1000u) << 3, (h0.z & 0x2000u) << 2));
-  x3 = as_type<half4>(as_type<ushort4>(x3) ^ ushort4(0u, 0u, (h0.w & 0x1000u) << 3, (h0.w & 0x2000u) << 2));
-  acc0 = fma(Acc4(w0), Acc4(x0), acc0); acc1 = fma(Acc4(w1), Acc4(x1), acc1);
-  acc0 = fma(Acc4(w2), Acc4(x2), acc0); acc1 = fma(Acc4(w3), Acc4(x3), acc1);
-}
-
-// 8-wide prefetch: issue all 8 cb128k gathers before FMAs to overlap L2 latency.
-template <typename Acc4, typename XPtr, typename CbPtr>
-__attribute__((always_inline)) inline void trellis_acc8_pf(thread Acc4 &acc0, thread Acc4 &acc1,
-                                                           ushort4 s0, ushort4 s1,
-                                                           XPtr x_chunk, CbPtr cb128k, uint x_base) {
-  ushort4 h0, h1;
-  ushort4 i0 = trellis_hash4(s0, h0);
-  ushort4 i1 = trellis_hash4(s1, h1);
-  half4 w0 = cb128k[i0.x], w1 = cb128k[i0.y], w2 = cb128k[i0.z], w3 = cb128k[i0.w];
-  half4 w4 = cb128k[i1.x], w5 = cb128k[i1.y], w6 = cb128k[i1.z], w7 = cb128k[i1.w];
-  half4 x0 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 0u]) ^ ushort4(0u, 0u, (h0.x & 0x1000u) << 3, (h0.x & 0x2000u) << 2));
-  half4 x1 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 1u]) ^ ushort4(0u, 0u, (h0.y & 0x1000u) << 3, (h0.y & 0x2000u) << 2));
-  half4 x2 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 2u]) ^ ushort4(0u, 0u, (h0.z & 0x1000u) << 3, (h0.z & 0x2000u) << 2));
-  half4 x3 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 3u]) ^ ushort4(0u, 0u, (h0.w & 0x1000u) << 3, (h0.w & 0x2000u) << 2));
-  half4 x4 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 4u]) ^ ushort4(0u, 0u, (h1.x & 0x1000u) << 3, (h1.x & 0x2000u) << 2));
-  half4 x5 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 5u]) ^ ushort4(0u, 0u, (h1.y & 0x1000u) << 3, (h1.y & 0x2000u) << 2));
-  half4 x6 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 6u]) ^ ushort4(0u, 0u, (h1.z & 0x1000u) << 3, (h1.z & 0x2000u) << 2));
-  half4 x7 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 7u]) ^ ushort4(0u, 0u, (h1.w & 0x1000u) << 3, (h1.w & 0x2000u) << 2));
-  acc0 = fma(Acc4(w0), Acc4(x0), acc0); acc1 = fma(Acc4(w1), Acc4(x1), acc1);
-  acc0 = fma(Acc4(w2), Acc4(x2), acc0); acc1 = fma(Acc4(w3), Acc4(x3), acc1);
-  acc0 = fma(Acc4(w4), Acc4(x4), acc0); acc1 = fma(Acc4(w5), Acc4(x5), acc1);
-  acc0 = fma(Acc4(w6), Acc4(x6), acc0); acc1 = fma(Acc4(w7), Acc4(x7), acc1);
-}
-
-inline uint fshl32(uint hi, uint lo, uint shift) {
-  return (hi << shift) | (lo >> (32u - shift));
-}
-
-// Unpacks one 576-element trellis chunk (9 groups x 16 states) for bit-rate r in 4..8,
-// invoking emit(s0, s1, x_base) for each 8-state half-group.
-template <typename Emit>
-__attribute__((always_inline)) inline void trellis_walk_chunk_576(const device uchar *chunk, uint r, uint lane,
-                                                                  Emit emit) {
-  if (r == 4u) {
-    const device uint2 *p = reinterpret_cast<const device uint2 *>(chunk);
-    uint prev = p[256u + lane].y;
-    for (uint g = 0u; g < 9u; ++g) {
-      uint2 v = p[g * 32u + lane];
-      uint a = v.x, b = v.y;
-      ushort4 s0 = ushort4(ushort(fshl32(prev, a, 4u)), ushort(fshl32(prev, a, 8u)),
-                           ushort(fshl32(prev, a, 12u)), ushort(a >> 16));
-      ushort4 s1 = ushort4(ushort(a >> 12), ushort(a >> 8), ushort(a >> 4), ushort(a));
-      emit(s0, s1, g * 16u);
-      ushort4 s2 = ushort4(ushort(fshl32(a, b, 4u)), ushort(fshl32(a, b, 8u)),
-                           ushort(fshl32(a, b, 12u)), ushort(b >> 16));
-      ushort4 s3 = ushort4(ushort(b >> 12), ushort(b >> 8), ushort(b >> 4), ushort(b));
-      emit(s2, s3, g * 16u + 8u);
-      prev = b;
-    }
-  } else if (r == 5u) {
-    uint prev = uint(reinterpret_cast<const device ushort *>(chunk + 2816u)[lane]);
-    for (uint g = 0u; g < 9u; ++g) {
-      const device uchar *gp = chunk + g * 320u;
-      uint2 v = reinterpret_cast<const device uint2 *>(gp)[lane];
-      ushort w2s = reinterpret_cast<const device ushort *>(gp + 256u)[lane];
-      uint a = v.x, b = v.y, c = uint(w2s);
-      ushort4 s0 = ushort4(ushort(fshl32(prev, a, 5u)), ushort(fshl32(prev, a, 10u)),
-                           ushort(fshl32(prev, a, 15u)), ushort(a >> 12));
-      ushort4 s1 = ushort4(ushort(a >> 7), ushort(a >> 2),
-                           ushort(fshl32(a, b, 3u)), ushort(fshl32(a, b, 8u)));
-      emit(s0, s1, g * 16u);
-      ushort4 s2 = ushort4(ushort(fshl32(a, b, 13u)), ushort(b >> 14),
-                           ushort(b >> 9), ushort(b >> 4));
-      ushort4 s3 = ushort4(ushort((b << 1) | (c >> 15)), ushort((b << 6) | (c >> 10)),
-                           ushort((b << 11) | (c >> 5)), w2s);
-      emit(s2, s3, g * 16u + 8u);
-      prev = c;
-    }
-  } else if (r == 6u) {
-    uint prev = reinterpret_cast<const device uint *>(chunk + 3328u)[lane];
-    for (uint g = 0u; g < 9u; ++g) {
-      const device uchar *gp = chunk + g * 384u;
-      uint2 v = reinterpret_cast<const device uint2 *>(gp)[lane];
-      uint c = reinterpret_cast<const device uint *>(gp + 256u)[lane];
-      uint a = v.x, b = v.y;
-      ushort4 s0 = ushort4(ushort(fshl32(prev, a, 6u)), ushort(fshl32(prev, a, 12u)),
-                           ushort(a >> 14), ushort(a >> 8));
-      ushort4 s1 = ushort4(ushort(a >> 2), ushort(fshl32(a, b, 4u)),
-                           ushort(fshl32(a, b, 10u)), ushort(b >> 16));
-      emit(s0, s1, g * 16u);
-      ushort4 s2 = ushort4(ushort(b >> 10), ushort(b >> 4),
-                           ushort(fshl32(b, c, 2u)), ushort(fshl32(b, c, 8u)));
-      ushort4 s3 = ushort4(ushort(fshl32(b, c, 14u)), ushort(c >> 12),
-                           ushort(c >> 6), ushort(c));
-      emit(s2, s3, g * 16u + 8u);
-      prev = c;
-    }
-  } else if (r == 7u) {
-    uint prev = uint(reinterpret_cast<const device ushort *>(chunk + 3968u)[lane]);
-    for (uint g = 0u; g < 9u; ++g) {
-      const device uchar *gp = chunk + g * 448u;
-      uint2 v = reinterpret_cast<const device uint2 *>(gp)[lane];
-      uint c = reinterpret_cast<const device uint *>(gp + 256u)[lane];
-      ushort d_s = reinterpret_cast<const device ushort *>(gp + 384u)[lane];
-      uint a = v.x, b = v.y, d = uint(d_s);
-      ushort4 s0 = ushort4(ushort(fshl32(prev, a, 7u)), ushort(fshl32(prev, a, 14u)),
-                           ushort(a >> 11), ushort(a >> 4));
-      ushort4 s1 = ushort4(ushort(fshl32(a, b, 3u)), ushort(fshl32(a, b, 10u)),
-                           ushort(b >> 15), ushort(b >> 8));
-      emit(s0, s1, g * 16u);
-      ushort4 s2 = ushort4(ushort(b >> 1), ushort(fshl32(b, c, 6u)),
-                           ushort(fshl32(b, c, 13u)), ushort(c >> 12));
-      ushort4 s3 = ushort4(ushort(c >> 5), ushort((c << 2) | (d >> 14)),
-                           ushort((c << 9) | (d >> 7)), d_s);
-      emit(s2, s3, g * 16u + 8u);
-      prev = d;
-    }
-  } else { // r == 8u
-    const device uint4 *p = reinterpret_cast<const device uint4 *>(chunk);
-    uint prev = p[256u + lane].w;
-    for (uint g = 0u; g < 9u; ++g) {
-      uint4 v = p[g * 32u + lane];
-      uint a = v.x, b = v.y, c = v.z, d = v.w;
-      ushort4 s0 = ushort4(ushort(fshl32(prev, a, 8u)), ushort(a >> 16), ushort(a >> 8), ushort(a));
-      ushort4 s1 = ushort4(ushort(fshl32(a, b, 8u)), ushort(b >> 16), ushort(b >> 8), ushort(b));
-      emit(s0, s1, g * 16u);
-      ushort4 s2 = ushort4(ushort(fshl32(b, c, 8u)), ushort(c >> 16), ushort(c >> 8), ushort(c));
-      ushort4 s3 = ushort4(ushort(fshl32(c, d, 8u)), ushort(d >> 16), ushort(d >> 8), ushort(d));
-      emit(s2, s3, g * 16u + 8u);
-      prev = d;
-    }
-  }
-}
-
-template <typename Acc4 = half4, typename XPtr, typename CbPtr>
-__attribute__((always_inline)) inline float trellis_chunk_576(const device uchar *chunk, uint r, uint lane,
-                                                              XPtr x_chunk, CbPtr cb128k) {
-  Acc4 acc0 = Acc4(0);
-  Acc4 acc1 = Acc4(0);
-  trellis_walk_chunk_576(chunk, r, lane, [&](ushort4 s0, ushort4 s1, uint x_base) __attribute__((always_inline)) {
-    trellis_acc4<Acc4>(acc0, acc1, s0, x_chunk, cb128k, x_base);
-    trellis_acc4<Acc4>(acc0, acc1, s1, x_chunk, cb128k, x_base + 4u);
-  });
-  float4 sum = float4(acc0) + float4(acc1);
-  return sum.x + sum.y + sum.z + sum.w;
-}
-
-template <typename Acc4 = half4, typename XPtr, typename CbPtr>
-__attribute__((always_inline)) inline float trellis_chunk_576_pf8(const device uchar *chunk, uint r, uint lane,
-                                                                  XPtr x_chunk, CbPtr cb128k) {
-  Acc4 acc0 = Acc4(0), acc1 = Acc4(0);
-  trellis_walk_chunk_576(chunk, r, lane, [&](ushort4 s0, ushort4 s1, uint x_base) __attribute__((always_inline)) {
-    trellis_acc8_pf<Acc4>(acc0, acc1, s0, s1, x_chunk, cb128k, x_base);
-  });
-  float4 sum = float4(acc0) + float4(acc1);
-  return sum.x + sum.y + sum.z + sum.w;
-}
 
 inline float nf4_g128_range(const device uint4 *pay, const device half *sc, const constant half4 *xr,
                             uint row_blk, uint lane, uint groups, uint g0, uint g1) {
@@ -338,11 +28,9 @@ inline float nf4_g128_range(const device uint4 *pay, const device half *sc, cons
     for (uint k = 0u; k < 4u; ++k) {
       uint4 w = wp[k * 32u];
       uint xk = xb + k * 8u;
-      auto do_u32 = [&](uint word, uint off) {
-        half4 w0 = half4(kNf4H[word & 15u], kNf4H[(word >> 4) & 15u],
-                         kNf4H[(word >> 8) & 15u], kNf4H[(word >> 12) & 15u]);
-        half4 w1 = half4(kNf4H[(word >> 16) & 15u], kNf4H[(word >> 20) & 15u],
-                         kNf4H[(word >> 24) & 15u], kNf4H[(word >> 28) & 15u]);
+      auto do_u32 = [&](uint word, uint off) __attribute__((always_inline)) {
+        half4 w0 = half4(kNf4H2[word & 255u], kNf4H2[(word >> 8) & 255u]);
+        half4 w1 = half4(kNf4H2[(word >> 16) & 255u], kNf4H2[word >> 24]);
         a0 = fma(w0, xr[xk + off], a0);
         a1 = fma(w1, xr[xk + off + 1u], a1);
       };
@@ -388,55 +76,6 @@ inline float nf5_g64_range(const device uchar *pay, const device half *sc, const
     acc = fma(s.x + s.y + s.z + s.w, float(scale), acc);
   }
   return acc;
-}
-
-inline float eora_a_dot(const device half4 *eora_a, const device float4 *t_in, uint row_blk, uint lane, uint row) {
-  const device half4 *ap = eora_a + ulong(row_blk) * 256ul + ulong(lane);
-  const device float4 *tp = t_in + ulong(row) * 8ul;
-  float4 acc = float4(0.0f);
-  for (uint k = 0u; k < 8u; ++k) {
-    acc = fma(float4(ap[k * 32u]), tp[k], acc);
-  }
-  return acc.x + acc.y + acc.z + acc.w;
-}
-
-// Decodes 4 trellis weights with sign flips applied once to reuse across multiple rows.
-template <typename CbPtr>
-__attribute__((always_inline)) inline void trellis_load4_signed(ushort4 s0, CbPtr cb128k,
-                                                                thread half4 &w0, thread half4 &w1,
-                                                                thread half4 &w2, thread half4 &w3) {
-  ushort4 h0;
-  ushort4 i0 = trellis_hash4(s0, h0);
-  w0 = cb128k[i0.x]; w1 = cb128k[i0.y]; w2 = cb128k[i0.z]; w3 = cb128k[i0.w];
-  w0 = as_type<half4>(as_type<ushort4>(w0) ^ ushort4(0u, 0u, (h0.x & 0x1000u) << 3, (h0.x & 0x2000u) << 2));
-  w1 = as_type<half4>(as_type<ushort4>(w1) ^ ushort4(0u, 0u, (h0.y & 0x1000u) << 3, (h0.y & 0x2000u) << 2));
-  w2 = as_type<half4>(as_type<ushort4>(w2) ^ ushort4(0u, 0u, (h0.z & 0x1000u) << 3, (h0.z & 0x2000u) << 2));
-  w3 = as_type<half4>(as_type<ushort4>(w3) ^ ushort4(0u, 0u, (h0.w & 0x1000u) << 3, (h0.w & 0x2000u) << 2));
-}
-
-// 2-row trellis decode with 2 accumulators and 4 parallel codebook loads.
-template <typename Acc4, typename XPtr, typename CbPtr>
-__attribute__((always_inline)) inline void trellis_acc4_2r(thread Acc4 &a0, thread Acc4 &a1, ushort4 s0,
-                                                           XPtr xr0, XPtr xr1, CbPtr cb128k, uint x_off) {
-  half4 w0, w1, w2, w3;
-  trellis_load4_signed(s0, cb128k, w0, w1, w2, w3);
-  Acc4 fw0 = Acc4(w0), fw1 = Acc4(w1), fw2 = Acc4(w2), fw3 = Acc4(w3);
-  a0 = fma(fw0, Acc4(xr0[x_off + 0u]), a0); a0 = fma(fw1, Acc4(xr0[x_off + 1u]), a0);
-  a0 = fma(fw2, Acc4(xr0[x_off + 2u]), a0); a0 = fma(fw3, Acc4(xr0[x_off + 3u]), a0);
-  a1 = fma(fw0, Acc4(xr1[x_off + 0u]), a1); a1 = fma(fw1, Acc4(xr1[x_off + 1u]), a1);
-  a1 = fma(fw2, Acc4(xr1[x_off + 2u]), a1); a1 = fma(fw3, Acc4(xr1[x_off + 3u]), a1);
-}
-
-template <typename Acc4 = half4, typename XPtr, typename CbPtr>
-__attribute__((always_inline)) inline float2 trellis_chunk_576_2r(const device uchar *chunk, uint rate, uint lane,
-                                                                  XPtr xr0, XPtr xr1, CbPtr cb128k) {
-  Acc4 a0 = Acc4(0), a1 = Acc4(0);
-  trellis_walk_chunk_576(chunk, rate, lane, [&](ushort4 s0, ushort4 s1, uint x_base) __attribute__((always_inline)) {
-    trellis_acc4_2r<Acc4>(a0, a1, s0, xr0, xr1, cb128k, x_base);
-    trellis_acc4_2r<Acc4>(a0, a1, s1, xr0, xr1, cb128k, x_base + 4u);
-  });
-  float4 s0 = float4(a0), s1 = float4(a1);
-  return float2(s0.x + s0.y + s0.z + s0.w, s1.x + s1.y + s1.z + s1.w);
 }
 
 // 4-row parallel-load trellis helper for LM head (single rate r = 8).
@@ -496,11 +135,9 @@ inline float4 nf4_g128_range_4r(const device uint4 *pay, const device half *sc,
     for (uint k = 0u; k < 4u; ++k) {
       uint4 w = wp[k * 32u];
       uint xk = xb + k * 8u;
-      auto do_u32 = [&](uint word, uint off) {
-        half4 w0 = half4(kNf4H[word & 15u], kNf4H[(word >> 4) & 15u],
-                         kNf4H[(word >> 8) & 15u], kNf4H[(word >> 12) & 15u]);
-        half4 w1 = half4(kNf4H[(word >> 16) & 15u], kNf4H[(word >> 20) & 15u],
-                         kNf4H[(word >> 24) & 15u], kNf4H[(word >> 28) & 15u]);
+      auto do_u32 = [&](uint word, uint off) __attribute__((always_inline)) {
+        half4 w0 = half4(kNf4H2[word & 255u], kNf4H2[(word >> 8) & 255u]);
+        half4 w1 = half4(kNf4H2[(word >> 16) & 255u], kNf4H2[word >> 24]);
         uint x = xk + off;
         a0 = fma(w0, xr0[x], a0); a0 = fma(w1, xr0[x + 1u], a0);
         a1 = fma(w0, xr1[x], a1); a1 = fma(w1, xr1[x + 1u], a1);
@@ -565,41 +202,7 @@ inline float4 nf5_g64_range_4r(const device uchar *pay, const device half *sc,
 }
 
 
-// Computes one 256-element R51-2304 output block: Q9 mixing, sign flip, and 256-pt FWHT.
-__attribute__((always_inline)) inline half r51_block_2304(const device bfloat *xr, const device float *signs,
-                                                          const device float *q9, uint blk, uint tid, uint sg,
-                                                          uint lane, threadgroup float (&buf)[8][32]) {
-  float acc = 0.0f;
-  for (uint j = 0u; j < 9u; ++j) {
-    uint idx = j * 256u + tid;
-    acc = fma(q9[blk * 9u + j], signs[idx] * float(xr[idx]), acc);
-  }
-  return half(clamp(fwht256_tg(acc, sg, lane, buf), -65504.0f, 65504.0f));
-}
-
-// Unpacks 16 NF3 weights (4 half4 vectors) from one 32-bit low word and 16-bit high word.
-__attribute__((always_inline)) inline void nf3_decode16(uint lw, uint hw,
-                                                        thread half4 &w0, thread half4 &w1,
-                                                        thread half4 &w2, thread half4 &w3) {
-  w0 = half4(kNf3H[(lw & 3u) | ((hw << 2) & 4u)],
-             kNf3H[((lw >> 2) & 3u) | ((hw << 1) & 4u)],
-             kNf3H[((lw >> 4) & 3u) | (hw & 4u)],
-             kNf3H[((lw >> 6) & 3u) | ((hw >> 1) & 4u)]);
-  w1 = half4(kNf3H[((lw >> 8) & 3u) | ((hw >> 2) & 4u)],
-             kNf3H[((lw >> 10) & 3u) | ((hw >> 3) & 4u)],
-             kNf3H[((lw >> 12) & 3u) | ((hw >> 4) & 4u)],
-             kNf3H[((lw >> 14) & 3u) | ((hw >> 5) & 4u)]);
-  w2 = half4(kNf3H[((lw >> 16) & 3u) | ((hw >> 6) & 4u)],
-             kNf3H[((lw >> 18) & 3u) | ((hw >> 7) & 4u)],
-             kNf3H[((lw >> 20) & 3u) | ((hw >> 8) & 4u)],
-             kNf3H[((lw >> 22) & 3u) | ((hw >> 9) & 4u)]);
-  w3 = half4(kNf3H[((lw >> 24) & 3u) | ((hw >> 10) & 4u)],
-             kNf3H[((lw >> 26) & 3u) | ((hw >> 11) & 4u)],
-             kNf3H[((lw >> 28) & 3u) | ((hw >> 12) & 4u)],
-             kNf3H[((lw >> 30) & 3u) | ((hw >> 13) & 4u)]);
-}
-
-// Single-route MoE gate+up trellis projection body shared by fv51_moe_gu and fv51_moe_gu_any.
+// Single-route MoE gate+up trellis projection body.
 __attribute__((always_inline)) inline void fv51_moe_gu_single(const device uchar *gu_pay, const device half *gu_al,
                                                               const device uint4 *meta, const constant half4 *x_rot,
                                                               const constant half4 *exp_cb128k, device float *gu_out,
@@ -624,7 +227,7 @@ __attribute__((always_inline)) inline void fv51_moe_gu_single(const device uchar
   }
 }
 
-// Single-route MoE down trellis projection body shared by fv51_moe_dn and fv51_moe_dn_any.
+// Single-route MoE down trellis projection body.
 __attribute__((always_inline)) inline void fv51_moe_dn_single(const device uchar *dn_pay, const device half *dn_al,
                                                               const device uint4 *meta, const device uint *route_rows,
                                                               const constant half4 *dn_rot,
@@ -718,34 +321,18 @@ kernel void fv51_r51_qkv_2304(const device bfloat *x0 [[buffer(0)]],
 
   const device bfloat4 *xr4 = reinterpret_cast<const device bfloat4 *>(x0 + ulong(row) * 2304ul);
   uint eora_end = rot_tgs + (p.has_eora ? 32u : 0u);
+  threadgroup float red[8];
   if (blk < eora_end) {
     uint r = blk - rot_tgs;
     const device half4 *br4 = reinterpret_cast<const device half4 *>(eora_b + ulong(r) * 2304ul);
-    float4 acc4 = float4(0.0f);
-    for (uint k = tid; k < 576u; k += 256u) acc4 = fma(float4(br4[k]), float4(xr4[k]), acc4);
-    float acc = simd_sum(acc4.x + acc4.y + acc4.z + acc4.w);
-    threadgroup float red[8];
-    if (lane == 0u) red[sg] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-      eora_t[ulong(row) * 32ul + ulong(r)] =
-          red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
-    }
+    fv51_eora_b_dot<576u, 256u>(br4, xr4, eora_t + ulong(row) * 32ul + ulong(r), tid, sg, lane, red);
     return;
   }
 
   uint h = blk - eora_end;
   const device float4 *wr4 = reinterpret_cast<const device float4 *>(sink_w + ulong(h) * 2304ul);
-  float4 acc4 = float4(0.0f);
-  for (uint k = tid; k < 576u; k += 256u) acc4 = fma(wr4[k], float4(xr4[k]), acc4);
-  float acc = simd_sum(acc4.x + acc4.y + acc4.z + acc4.w);
-  threadgroup float red[8];
-  if (lane == 0u) red[sg] = acc;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0u) {
-    float total = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
-    full_packed[ulong(row) * ulong(p.full_stride) + 6528ul + ulong(h)] = bfloat(total);
-  }
+  fv51_sink_dot_2304(wr4, xr4, full_packed + ulong(row) * ulong(p.full_stride) + 6528ul + ulong(h),
+                     tid, sg, lane, red);
 }
 
 // Single-dispatch Kronecker-commuted R51-3072:
@@ -795,17 +382,8 @@ kernel void fv51_r51_3072_fused(const device bfloat *x [[buffer(0)]],
   uint r = tg.x - 24u;
   const device half4 *br4 = reinterpret_cast<const device half4 *>(eora_b + ulong(r) * 3072ul);
   const device bfloat4 *xr4 = reinterpret_cast<const device bfloat4 *>(xr);
-  float4 acc4 = float4(0.0f);
-  for (uint k = tid; k < 768u; k += 128u) {
-    acc4 = fma(float4(br4[k]), float4(xr4[k]), acc4);
-  }
-  float acc = simd_sum(acc4.x + acc4.y + acc4.z + acc4.w);
   threadgroup float red[4];
-  if (lane == 0u) red[sg] = acc;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0u) {
-    eora_t[ulong(row) * 32ul + ulong(r)] = red[0] + red[1] + red[2] + red[3];
-  }
+  fv51_eora_b_dot<768u, 128u>(br4, xr4, eora_t + ulong(row) * 32ul + ulong(r), tid, sg, lane, red);
 }
 
 // Tiered embedding lookup + inverse R51 -> bfloat [rows, 2304].
@@ -1100,13 +678,7 @@ kernel void fv51_moe_r51_and_router(const device bfloat *x [[buffer(0)]],
 
   // 16 TGs x 8 simdgroups = 128 experts, 1 simdgroup per expert, bfloat4 loads.
   uint expert = (blk - 9u) * 8u + sg;
-  const device bfloat4 *wr4 = reinterpret_cast<const device bfloat4 *>(router_w + ulong(expert) * 2304ul);
-  const device bfloat4 *xr4 = reinterpret_cast<const device bfloat4 *>(xr);
-  float4 acc4 = float4(0.0f);
-  for (uint k = lane; k < 576u; k += 32u) {
-    acc4 = fma(float4(wr4[k]), float4(xr4[k]), acc4);
-  }
-  float acc = simd_sum(acc4.x + acc4.y + acc4.z + acc4.w);
+  float acc = fv51_router_expert_dot(router_w, xr, expert, lane);
   if (lane == 0u) scores[ulong(row) * 128ul + ulong(expert)] = acc;
 }
 
@@ -1132,37 +704,9 @@ kernel void fv51_moe_topk_route(const device float *scores [[buffer(0)]],
   sh_ranked[tid] = sig + bias[tid];
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  if (sg != 0u) return;
-  float ls[4];
-  for (uint s = 0u; s < 4u; ++s) ls[s] = sh_ranked[lane + s * 32u];
-
   threadgroup float ordered[8];
-  ulong base = ulong(row) * 8ul;
-  for (uint rank = 0u; rank < 8u; ++rank) {
-    float best = -INFINITY;
-    uint best_s = 0u;
-    for (uint s = 0u; s < 4u; ++s) {
-      if (ls[s] > best) {
-        best = ls[s];
-        best_s = s;
-      }
-    }
-    float row_best = simd_max(best);
-    uint cand = (best == row_best) ? (lane + best_s * 32u) : 0xFFFFFFFFu;
-    uint winner = simd_min(cand);
-    if (winner >= 128u) winner = rank;
-    if (cand == winner) ls[best_s] = -INFINITY;
-    if (lane == 0u) {
-      ordered[rank] = sh_sig[winner];
-      selected[base + rank] = winner;
-      route_rows[base + rank] = uint(base + rank);
-    }
-  }
-  simdgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane < 8u) {
-    float denom = ordered[0] + ordered[1] + ordered[2] + ordered[3] +
-                  ordered[4] + ordered[5] + ordered[6] + ordered[7];
-    routing_weights[base + lane] = (ordered[lane] / (denom + 1e-20f)) * 8.0f;
+  if (sg == 0u) {
+    fv51_topk8_select_sg0(sh_ranked, sh_sig, ordered, selected, routing_weights, route_rows, ulong(row) * 8ul, lane);
   }
 }
 
@@ -1599,9 +1143,9 @@ kernel void fv51_lmhead_t1_nf4_m8(const device uint4 *pay [[buffer(0)]],
     for (uint k = 0u; k < 4u; ++k) {
       uint4 w = wp[k * 32u];
       uint xk = xb + k * 8u;
-      auto do_u32 = [&](uint word, uint off) {
-        half4 w0 = half4(kNf4H[word & 15u], kNf4H[(word >> 4) & 15u], kNf4H[(word >> 8) & 15u], kNf4H[(word >> 12) & 15u]);
-        half4 w1 = half4(kNf4H[(word >> 16) & 15u], kNf4H[(word >> 20) & 15u], kNf4H[(word >> 24) & 15u], kNf4H[(word >> 28) & 15u]);
+      auto do_u32 = [&](uint word, uint off) __attribute__((always_inline)) {
+        half4 w0 = half4(kNf4H2[word & 255u], kNf4H2[(word >> 8) & 255u]);
+        half4 w1 = half4(kNf4H2[(word >> 16) & 255u], kNf4H2[word >> 24]);
         uint x = xk + off;
         a0 = fma(w0, xr0[x], a0); a0 = fma(w1, xr0[x + 1u], a0);
         a1 = fma(w0, xr1[x], a1); a1 = fma(w1, xr1[x + 1u], a1);
@@ -1802,7 +1346,7 @@ kernel void fv51_nf4_g128_o_m(const device uint4 *pay [[buffer(0)]],
 
   uint sg = tid >> 5;
   uint lane = tid & 31u;
-  float4 partial = nf4_g128_range_4r_pl(pay, sc,
+  float4 partial = nf4_g128_range_4r(pay, sc,
                                      x + ulong(r0) * 768ul, x + ulong(r1) * 768ul,
                                      x + ulong(r2) * 768ul, x + ulong(r3) * 768ul,
                                      row_blk, lane, 24u, sg * 3u, sg * 3u + 3u);
@@ -2021,7 +1565,7 @@ kernel void fv51_lmhead_t2_nf3_m8(const device uchar *pay [[buffer(0)]],
     uint xb = g * 32u;
     auto do_word = [&](uint lw, uint hw, uint xk) __attribute__((always_inline)) {
       half4 w0, w1, w2, w3;
-      nf3_decode16_pl(lw, hw, w0, w1, w2, w3);
+      nf3_decode16(lw, hw, w0, w1, w2, w3);
       auto mac = [&](half4 w, uint x) __attribute__((always_inline)) {
         a0 = fma(w, x_rot[o0 + x], a0); a1 = fma(w, x_rot[o1 + x], a1);
         a2 = fma(w, x_rot[o2 + x], a2); a3 = fma(w, x_rot[o3 + x], a3);
@@ -2444,4 +1988,3 @@ kernel void fv51_moe_dn_any(const device uchar *dn_pay [[buffer(0)]],
     }
   }
 }
-

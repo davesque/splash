@@ -620,7 +620,7 @@ void testMoeIndirectGrouping(metal::MetalBackend &backend) {
   auto guAlBuf = upload(backend, guAl, "guAl"), dnAlBuf = upload(backend, dnAl, "dnAl");
   auto xRotBuf = upload(backend, xRot, "xRot"), dnRotBuf = upload(backend, dnRot, "dnRot");
 
-  auto tilesBuf = backend.allocateBuffer((4ull + totalRoutes * 4ull) * 4ull * sizeof(uint32_t), metal::BufferStorage::Shared, "moeTiles");
+  auto tilesBuf = backend.allocateBuffer((3ull + totalRoutes * 3ull) * 4ull * sizeof(uint32_t), metal::BufferStorage::Shared, "moeTiles");
   auto sortedBuf = backend.allocateBuffer(totalRoutes * sizeof(uint32_t), metal::BufferStorage::Shared, "sortedRoutes");
   auto sortedXBuf = backend.allocateBuffer((totalRoutes + 128ull) * 2304ull * sizeof(__fp16), metal::BufferStorage::Shared, "sortedXRot");
   auto dnRotPadBuf = backend.allocateBuffer((totalRoutes + 128ull) * 1152ull * sizeof(__fp16), metal::BufferStorage::Shared, "dnRotPad");
@@ -696,7 +696,8 @@ void testMoeSwigluR51AndDownOverflow(metal::MetalBackend &backend) {
   const std::vector<float> q9 = makeOrthogonalMatrix(9, rng);
 
   auto guBuf = upload(backend, gu, "swiglu_gu"), sgBuf = upload(backend, sg, "swiglu_sg"), qBuf = upload(backend, q9, "swiglu_q9");
-  auto dnRotBuf = backend.allocateBuffer(totalRoutes * 1152u * sizeof(__fp16), metal::BufferStorage::Shared, "dn_rot");
+  auto dnRotBuf = backend.allocateBuffer((totalRoutes + 128u) * 1152u * sizeof(__fp16), metal::BufferStorage::Shared, "dn_rot");
+  std::memset(dnRotBuf.contents(), 0, dnRotBuf.sizeBytes());
 
   Fv51MoeParams p{.rows = rows, .routes_per_row = routesPerRow, .out_cols = 2304, .in_cols = 1152};
   {
@@ -743,7 +744,7 @@ void testMoeSwigluR51AndDownOverflow(metal::MetalBackend &backend) {
   auto cbBuf = upload(backend, cb, "cb_big"), selBuf = upload(backend, selected, "sel_big");
   auto rrBuf = upload(backend, routeRows, "rr_big"), metaBuf = upload(backend, meta, "meta_big");
   auto dnPayBuf = upload(backend, dnPay, "dnPay_big"), dnAlBuf = upload(backend, dnAl, "dnAl_big");
-  auto tilesBuf = backend.allocateBuffer((4ull + totalRoutes * 4ull) * 4ull * sizeof(uint32_t), metal::BufferStorage::Shared, "tiles_big");
+  auto tilesBuf = backend.allocateBuffer((3ull + totalRoutes * 3ull) * 4ull * sizeof(uint32_t), metal::BufferStorage::Shared, "tiles_big");
   auto sortedBuf = backend.allocateBuffer(totalRoutes * sizeof(uint32_t), metal::BufferStorage::Shared, "sorted_big");
   auto out1Buf = backend.allocateBuffer(totalRoutes * 2304ull * sizeof(uint16_t), metal::BufferStorage::Shared, "dn1_big");
   auto out2Buf = backend.allocateBuffer(totalRoutes * 2304ull * sizeof(uint16_t), metal::BufferStorage::Shared, "dn2_big");
@@ -1133,7 +1134,6 @@ void testNf4AndNf5Mpp(metal::MetalBackend &backend) {
 void testR51AndSwigluV2(metal::MetalBackend &backend) {
   std::mt19937 rng(31415);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
-  const uint32_t maxRows = 65u;
   std::vector<float> sg23(2304u), sg30(3072u), sg11(1152u);
   for (auto &v : sg23) v = (rng() & 1u) ? 1.0f : -1.0f;
   for (auto &v : sg30) v = (rng() & 1u) ? 1.0f : -1.0f;
@@ -1142,7 +1142,7 @@ void testR51AndSwigluV2(metal::MetalBackend &backend) {
   const auto q9d = makeOrthogonalMatrix(9u, rng);
   const auto q3 = makeOrthogonalMatrix(3u, rng);
   std::vector<__fp16> eb23(32u * 2304u), eb30(32u * 3072u);
-  std::vector<float> sinkW(24u * 2304u), routerW_f(128u * 2304u);
+  std::vector<float> sinkW(24u * 2304u);
   std::vector<uint16_t> routerW(128u * 2304u);
   for (auto &v : eb23) v = static_cast<__fp16>(dist(rng) * 0.2f);
   for (auto &v : eb30) v = static_cast<__fp16>(dist(rng) * 0.2f);
@@ -1153,7 +1153,6 @@ void testR51AndSwigluV2(metal::MetalBackend &backend) {
   auto q9B = upload(backend, q9, "v2_q9"), q9dB = upload(backend, q9d, "v2_q9d"), q3B = upload(backend, q3, "v2_q3");
   auto eb23B = upload(backend, eb23, "v2_eb23"), eb30B = upload(backend, eb30, "v2_eb30");
   auto sinkB = upload(backend, sinkW, "v2_sink"), rtrB = upload(backend, routerW, "v2_rtr");
-  (void)maxRows;
 
   for (const uint32_t rows : {1u, 4u, 32u, 65u}) {
     std::vector<uint16_t> x0(size_t{rows} * 2304u), x1(size_t{rows} * 2304u), x2(size_t{rows} * 2304u);
@@ -1403,7 +1402,7 @@ void testMoeMppDirectM32AllRatesAndSizes(metal::MetalBackend &backend) {
   auto guAlB = upload(backend, guAl, "v4_guA"), dnAlB = upload(backend, dnAl, "v4_dnA");
   auto xRotB = upload(backend, xRot, "v4_xR"), dnRotB = upload(backend, dnRot, "v4_dnR");
 
-  auto tilesB = backend.allocateBuffer((4ull + totalRoutes * 4ull) * 4ull * sizeof(uint32_t), metal::BufferStorage::Shared, "v4_tiles");
+  auto tilesB = backend.allocateBuffer((3ull + totalRoutes * 3ull) * 4ull * sizeof(uint32_t), metal::BufferStorage::Shared, "v4_tiles");
   auto sortedB = backend.allocateBuffer(totalRoutes * sizeof(uint32_t), metal::BufferStorage::Shared, "v4_sorted");
   auto guRef = backend.allocateBuffer(size_t{totalRoutes} * 2304u * sizeof(float), metal::BufferStorage::Shared, "v4_guR");
   auto dnRef = backend.allocateBuffer(size_t{totalRoutes} * 2304u * sizeof(uint16_t), metal::BufferStorage::Shared, "v4_dnR");
@@ -1475,7 +1474,7 @@ void testMoeMppDirectM32AllRatesAndSizes(metal::MetalBackend &backend) {
     auto sCbB = upload(backend, sCb, "sd_cb"), sSelB = upload(backend, sSel, "sd_sel"), sRRB = upload(backend, sRR, "sd_rr");
     auto sMetaB = upload(backend, sMeta, "sd_meta"), sPayB = upload(backend, sPay, "sd_pay"), sAlB = upload(backend, sAl, "sd_al");
     auto sRotB = upload(backend, sRot, "sd_rot");
-    auto sTilesB = backend.allocateBuffer((4ull + sRoutes * 4ull) * 4ull * sizeof(uint32_t), metal::BufferStorage::Shared, "sd_t");
+    auto sTilesB = backend.allocateBuffer((3ull + sRoutes * 3ull) * 4ull * sizeof(uint32_t), metal::BufferStorage::Shared, "sd_t");
     auto sSortB = backend.allocateBuffer(sRoutes * sizeof(uint32_t), metal::BufferStorage::Shared, "sd_s");
     auto sOutB = backend.allocateBuffer(size_t{sRoutes} * 2304u * sizeof(uint16_t), metal::BufferStorage::Shared, "sd_o");
     Fv51MoeParams sdp{.rows = sRows, .routes_per_row = 8u, .out_cols = 2304u, .in_cols = 1152u};

@@ -90,7 +90,7 @@ struct Fv51Scratch final {
   metal::MetalBuffer eoraT;           // float[maxRows * 32]
   metal::MetalBuffer moeGu;           // float[maxRows * 8 * 2304]
   metal::MetalBuffer moeDnRot;        // half[(maxRows * 8 + 128) * 1152]
-  metal::MetalBuffer moeTiles;        // uint4[4 + maxRows * 8 * 4]
+  metal::MetalBuffer moeTiles;        // uint4[3 + maxRows * 8 * 3]
   metal::MetalBuffer moeSortedRoutes; // uint32_t[maxRows * 8]
   metal::MetalBuffer routerCounter;   // atomic uint[4] (zero-init, self-resetting)
   uint32_t maxRows = 0;
