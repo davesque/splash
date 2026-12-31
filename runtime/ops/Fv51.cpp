@@ -51,8 +51,7 @@ uint64_t Fv51Scratch::requiredBytes(uint32_t maxRows) noexcept {
          pageAlign(r * kRoutesPerToken * kHidden * sizeof(float)) +
          pageAlign((r * kRoutesPerToken + 128ull) * kIntermediate * sizeof(uint16_t)) +
          pageAlign((3ull + r * kRoutesPerToken * 3ull) * 4ull * sizeof(uint32_t)) +
-         pageAlign(r * kRoutesPerToken * sizeof(uint32_t)) +
-         pageAlign(16ull);
+         pageAlign(r * kRoutesPerToken * sizeof(uint32_t));
 }
 
 Fv51Scratch Fv51Scratch::allocate(metal::MetalBackend &backend, uint32_t maxRows) {
@@ -72,8 +71,6 @@ Fv51Scratch Fv51Scratch::allocate(metal::MetalBackend &backend, uint32_t maxRows
                                       metal::BufferStorage::Private, "fv51.moe_tiles");
   s.moeSortedRoutes = backend.allocateBuffer(r * kRoutesPerToken * sizeof(uint32_t),
                                              metal::BufferStorage::Private, "fv51.moe_sorted_routes");
-  s.routerCounter = backend.allocateBuffer(16ull, metal::BufferStorage::Shared, "fv51.router_counter");
-  std::memset(s.routerCounter.contents(), 0, 16);
   return s;
 }
 
@@ -90,15 +87,13 @@ uint64_t Fv51Scratch::allocatedBytes() const noexcept {
   return (xRot ? xRot.allocatedBytes() : 0) + (sortedXRot ? sortedXRot.allocatedBytes() : 0) +
          (eoraT ? eoraT.allocatedBytes() : 0) + (moeGu ? moeGu.allocatedBytes() : 0) +
          (moeDnRot ? moeDnRot.allocatedBytes() : 0) + (moeTiles ? moeTiles.allocatedBytes() : 0) +
-         (moeSortedRoutes ? moeSortedRoutes.allocatedBytes() : 0) +
-         (routerCounter ? routerCounter.allocatedBytes() : 0);
+         (moeSortedRoutes ? moeSortedRoutes.allocatedBytes() : 0);
 }
 
 std::vector<metal::MetalBuffer> Fv51Scratch::buffers() const {
   if (!maxRows) return {};
   std::vector<metal::MetalBuffer> out;
-  for (const metal::MetalBuffer &buf :
-       {xRot, sortedXRot, eoraT, moeGu, moeDnRot, moeTiles, moeSortedRoutes, routerCounter}) {
+  for (const metal::MetalBuffer &buf : {xRot, sortedXRot, eoraT, moeGu, moeDnRot, moeTiles, moeSortedRoutes}) {
     if (buf) out.push_back(buf);
   }
   return out;
@@ -237,14 +232,6 @@ void Fv51::addMoeRouting(metal::CommandGraph &graph, const Fv51LayerWeights &lay
   if (!rows) return;
   if (rows > scratch.maxRows) throw std::invalid_argument("Fv51 MoE routing rows exceed scratch");
   const Fv51R51Params rp{.rows = rows, .width = kHidden, .has_eora = 0, .full_stride = 0};
-  if (rows == 1u) {
-    graph.add("fv51_moe_r51_router_topk_m1",
-              {buffers.input, layer.sgGu, layer.qGu, scratch.xRot, moeWeights.router.plane0,
-               buffers.scratch.groupedInput, moeWeights.selectionBias, buffers.scratch.selectedExperts,
-               buffers.scratch.routingWeights, buffers.scratch.routeRows, scratch.routerCounter},
-              rp, {25, 1, 1}, {256, 1, 1});
-    return;
-  }
   if (rows >= 32u) {
     graph.add("fv51_moe_r51_and_router_v2",
               {buffers.input, layer.sgGu, layer.qGu, scratch.xRot, moeWeights.router.plane0,
@@ -257,6 +244,13 @@ void Fv51::addMoeRouting(metal::CommandGraph &graph, const Fv51LayerWeights &lay
               rp, {25, rows, 1}, {256, 1, 1});
   }
   const Fv51MoeParams tp{.rows = rows, .routes_per_row = kRoutesPerToken, .out_cols = kHidden, .in_cols = kHidden};
+  if (rows == 1u) {
+    graph.add("fv51_moe_topk_route",
+              {buffers.scratch.groupedInput, moeWeights.selectionBias, buffers.scratch.selectedExperts,
+               buffers.scratch.routingWeights, buffers.scratch.routeRows},
+              tp, {1, 1, 1}, {128, 1, 1});
+    return;
+  }
   if (rows <= 16u) {
     graph.add("fv51_moe_topk_group_v8_any",
               {buffers.scratch.groupedInput, moeWeights.selectionBias, buffers.scratch.selectedExperts,

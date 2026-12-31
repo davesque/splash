@@ -231,10 +231,10 @@ __attribute__((always_inline)) inline void trellis_load4_signed(ushort4 s0, CbPt
   ushort4 h0;
   ushort4 i0 = trellis_hash4(s0, h0);
   w0 = cb128k[i0.x]; w1 = cb128k[i0.y]; w2 = cb128k[i0.z]; w3 = cb128k[i0.w];
-  w0 = as_type<half4>(as_type<ushort4>(w0) ^ ushort4(0u, 0u, (h0.x & 0x1000u) << 3, (h0.x & 0x2000u) << 2));
-  w1 = as_type<half4>(as_type<ushort4>(w1) ^ ushort4(0u, 0u, (h0.y & 0x1000u) << 3, (h0.y & 0x2000u) << 2));
-  w2 = as_type<half4>(as_type<ushort4>(w2) ^ ushort4(0u, 0u, (h0.z & 0x1000u) << 3, (h0.z & 0x2000u) << 2));
-  w3 = as_type<half4>(as_type<ushort4>(w3) ^ ushort4(0u, 0u, (h0.w & 0x1000u) << 3, (h0.w & 0x2000u) << 2));
+  if (h0.x & 0x1000u) w0.z = -w0.z; if (h0.x & 0x2000u) w0.w = -w0.w;
+  if (h0.y & 0x1000u) w1.z = -w1.z; if (h0.y & 0x2000u) w1.w = -w1.w;
+  if (h0.z & 0x1000u) w2.z = -w2.z; if (h0.z & 0x2000u) w2.w = -w2.w;
+  if (h0.w & 0x1000u) w3.z = -w3.z; if (h0.w & 0x2000u) w3.w = -w3.w;
 }
 
 // Unpacks one 576-element trellis chunk (9 groups x 16 states) for bit-rate r in 4..8,
@@ -346,10 +346,11 @@ __attribute__((always_inline)) inline void trellis_acc4(thread Acc4 &acc0, threa
   ushort4 h0;
   ushort4 i0 = trellis_hash4(s0, h0);
   half4 w0 = cb128k[i0.x], w1 = cb128k[i0.y], w2 = cb128k[i0.z], w3 = cb128k[i0.w];
-  half4 x0 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 0u]) ^ ushort4(0u, 0u, (h0.x & 0x1000u) << 3, (h0.x & 0x2000u) << 2));
-  half4 x1 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 1u]) ^ ushort4(0u, 0u, (h0.y & 0x1000u) << 3, (h0.y & 0x2000u) << 2));
-  half4 x2 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 2u]) ^ ushort4(0u, 0u, (h0.z & 0x1000u) << 3, (h0.z & 0x2000u) << 2));
-  half4 x3 = as_type<half4>(as_type<ushort4>(x_chunk[x_base + 3u]) ^ ushort4(0u, 0u, (h0.w & 0x1000u) << 3, (h0.w & 0x2000u) << 2));
+  half4 x0 = x_chunk[x_base + 0u], x1 = x_chunk[x_base + 1u], x2 = x_chunk[x_base + 2u], x3 = x_chunk[x_base + 3u];
+  if (h0.x & 0x1000u) x0.z = -x0.z; if (h0.x & 0x2000u) x0.w = -x0.w;
+  if (h0.y & 0x1000u) x1.z = -x1.z; if (h0.y & 0x2000u) x1.w = -x1.w;
+  if (h0.z & 0x1000u) x2.z = -x2.z; if (h0.z & 0x2000u) x2.w = -x2.w;
+  if (h0.w & 0x1000u) x3.z = -x3.z; if (h0.w & 0x2000u) x3.w = -x3.w;
   acc0 = fma(Acc4(w0), Acc4(x0), acc0); acc1 = fma(Acc4(w1), Acc4(x1), acc1);
   acc0 = fma(Acc4(w2), Acc4(x2), acc0); acc1 = fma(Acc4(w3), Acc4(x3), acc1);
 }

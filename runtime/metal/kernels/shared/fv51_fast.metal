@@ -1,10 +1,9 @@
-// Single-read multi-block R51 rotation and fused M=1 MoE routing kernels for FV51MAC1.
+// Single-read multi-block R51 rotation kernels for FV51MAC1.
 
 #include <metal_stdlib>
 using namespace metal;
 
 #include "metal/kernels/common/fv51.h"
-#include "metal/kernels/common/split_reduce.h"
 
 namespace {
 
@@ -187,53 +186,4 @@ kernel void fv51_r51_3072_v2(const device bfloat *x [[buffer(0)]],
   const device bfloat4 *xr4 = reinterpret_cast<const device bfloat4 *>(xr);
   threadgroup float red[4];
   fv51_eora_b_dot<768u, 128u>(br4, xr4, eora_t + ulong(row) * 32ul + ulong(r), tid, sg, lane, red);
-}
-
-// Fused M=1 R51 + router logits + top-8 selection via coherent device arrival barrier.
-kernel void fv51_moe_r51_router_topk_m1(const device bfloat *x [[buffer(0)]],
-                                        const device float *signs [[buffer(1)]],
-                                        const device float *q9 [[buffer(2)]],
-                                        device half *x_rot [[buffer(3)]],
-                                        const device bfloat *router_w [[buffer(4)]],
-                                        device coherent(device) float *scores [[buffer(5)]],
-                                        const device float *bias [[buffer(6)]],
-                                        device uint *selected [[buffer(7)]],
-                                        device float *routing_weights [[buffer(8)]],
-                                        device uint *route_rows [[buffer(9)]],
-                                        device atomic_uint *counter [[buffer(10)]],
-                                        constant Fv51R51Params &p [[buffer(11)]],
-                                        uint tid [[thread_index_in_threadgroup]],
-                                        uint tg [[threadgroup_position_in_grid]],
-                                        uint sg [[simdgroup_index_in_threadgroup]],
-                                        uint lane [[thread_index_in_simdgroup]]) {
-  (void)p;
-  if (tg < 9u) {
-    threadgroup float buf[8][32];
-    x_rot[tg * 256u + tid] = r51_block_2304(x, signs, q9, tg, tid, sg, lane, buf);
-    return;
-  }
-
-  const uint expert = (tg - 9u) * 8u + sg;
-  const float acc = fv51_router_expert_dot(router_w, x, expert, lane);
-  if (lane == 0u) scores[expert] = acc;
-
-  threadgroup uint arrival;
-  if (!split_arrive_last(counter, 16u, tid, &arrival)) return;
-
-  threadgroup float sh_ranked[128];
-  threadgroup float sh_sig[128];
-  if (tid < 128u) {
-    const float logit = scores[tid];
-    const float sig = splash_sigmoid(logit);
-    sh_sig[tid] = sig;
-    sh_ranked[tid] = sig + bias[tid];
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  threadgroup float ordered[8];
-  if (sg == 0u) {
-    fv51_topk8_select_sg0(sh_ranked, sh_sig, ordered, selected, routing_weights, route_rows, 0ul, lane);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  split_release(counter, tid);
 }

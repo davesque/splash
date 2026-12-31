@@ -1221,54 +1221,6 @@ void testR51AndSwigluV2(metal::MetalBackend &backend) {
   }
 }
 
-void testMoeFusedM1(metal::MetalBackend &backend) {
-  std::mt19937 rng(98765);
-  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
-
-  // 1. fv51_moe_r51_router_topk_m1 across 5 consecutive invocations (verifies atomic counter self-reset).
-  std::vector<uint16_t> x(2304u), routerW(128u * 2304u);
-  std::vector<float> sg(2304u), bias(128u);
-  for (auto &v : x) v = floatToBfloat16(dist(rng));
-  for (auto &v : routerW) v = floatToBfloat16(dist(rng) * 0.25f);
-  for (auto &v : sg) v = (rng() & 1u) ? 1.0f : -1.0f;
-  for (auto &v : bias) v = dist(rng) * 0.1f;
-  const auto q9 = makeOrthogonalMatrix(9u, rng);
-  auto xB = upload(backend, x, "m1_x"), sgB = upload(backend, sg, "m1_sg"), q9B = upload(backend, q9, "m1_q9");
-  auto rtrB = upload(backend, routerW, "m1_rtr"), biasB = upload(backend, bias, "m1_bias");
-  auto cntB = backend.allocateBuffer(16ull, metal::BufferStorage::Shared, "m1_cnt");
-  std::memset(cntB.contents(), 0, 16);
-  auto xrR = backend.allocateBuffer(2304u * sizeof(__fp16), metal::BufferStorage::Shared, "m1_xrR");
-  auto xrG = backend.allocateBuffer(2304u * sizeof(__fp16), metal::BufferStorage::Shared, "m1_xrG");
-  auto scR = backend.allocateBuffer(128u * sizeof(float), metal::BufferStorage::Shared, "m1_scR");
-  auto scG = backend.allocateBuffer(128u * sizeof(float), metal::BufferStorage::Shared, "m1_scG");
-  auto selR = backend.allocateBuffer(8u * sizeof(uint32_t), metal::BufferStorage::Shared, "m1_selR");
-  auto selG = backend.allocateBuffer(8u * sizeof(uint32_t), metal::BufferStorage::Shared, "m1_selG");
-  auto wtR = backend.allocateBuffer(8u * sizeof(float), metal::BufferStorage::Shared, "m1_wtR");
-  auto wtG = backend.allocateBuffer(8u * sizeof(float), metal::BufferStorage::Shared, "m1_wtG");
-  auto rrR = backend.allocateBuffer(8u * sizeof(uint32_t), metal::BufferStorage::Shared, "m1_rrR");
-  auto rrG = backend.allocateBuffer(8u * sizeof(uint32_t), metal::BufferStorage::Shared, "m1_rrG");
-  Fv51R51Params rp{.rows = 1u, .width = 2304u, .has_eora = 0u, .full_stride = 0u};
-  Fv51MoeParams mp{.rows = 1u, .routes_per_row = 8u, .out_cols = 2304u, .in_cols = 2304u};
-  for (int iter = 0; iter < 5; ++iter) {
-    metal::CommandGraph g;
-    g.add("fv51_moe_r51_and_router", {xB, sgB, q9B, xrR, rtrB, scR}, rp, {25u, 1u, 1u}, {256, 1, 1});
-    g.add("fv51_moe_topk_route", {scR, biasB, selR, wtR, rrR}, mp, {1u, 1u, 1u}, {128, 1, 1});
-    g.add("fv51_moe_r51_router_topk_m1", {xB, sgB, q9B, xrG, rtrB, scG, biasB, selG, wtG, rrG, cntB}, rp, {25u, 1u, 1u}, {256, 1, 1});
-    runGraph(backend, g);
-    if (std::memcmp(selR.contents(), selG.contents(), 8u * sizeof(uint32_t)) != 0 ||
-        std::memcmp(rrR.contents(), rrG.contents(), 8u * sizeof(uint32_t)) != 0 ||
-        std::memcmp(wtR.contents(), wtG.contents(), 8u * sizeof(float)) != 0 ||
-        std::memcmp(xrR.contents(), xrG.contents(), 2304u * sizeof(__fp16)) != 0) {
-      throw std::runtime_error("fv51_moe_r51_router_topk_m1 mismatch at iter " + std::to_string(iter));
-    }
-    if (*static_cast<const uint32_t *>(cntB.contents()) != 0u) {
-      throw std::runtime_error("fv51_moe_r51_router_topk_m1 failed to reset counter");
-    }
-  }
-  std::printf("  [PASS] fv51_moe_r51_router_topk_m1      5/5 exact bit-for-bit + counter reset\n");
-
-}
-
 void testNf4AndNf5Mpp128(metal::MetalBackend &backend) {
   std::mt19937 rng(7319);
   std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
@@ -1806,7 +1758,6 @@ int main(int argc, char **argv) {
   testMalformedFv51Files(backend);
   testNf4AndNf5Mpp(backend);
   testR51AndSwigluV2(backend);
-  testMoeFusedM1(backend);
   testNf4AndNf5Mpp128(backend);
   testMoeMppDirectM32AllRatesAndSizes(backend);
   testLmHeadT1T2M8(backend);

@@ -1734,7 +1734,7 @@ kernel void fv51_moe_topk_group_v8_any(const device float *scores [[buffer(0)]],
                                        uint tid [[thread_index_in_threadgroup]],
                                        uint sg [[simdgroup_index_in_threadgroup]],
                                        uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup atomic_uint tg_cnt[128], tg_cursor[128];
+  threadgroup atomic_uint tg_cnt[128];
   threadgroup uint tg_selected[128], tg_sorted[128];
   threadgroup uint sg_cnt[4], sg_1[4], sg_2[4], sg_4[4];
   const uint total_routes = p.rows * p.routes_per_row;
@@ -1807,23 +1807,21 @@ kernel void fv51_moe_topk_group_v8_any(const device float *scores [[buffer(0)]],
   const uint base4 = off4 + excl4;
   const uint base2 = off2 + excl2;
   const uint base1 = off1 + excl1;
-  atomic_store_explicit(&tg_cursor[tid], base_off, memory_order_relaxed);
   if (tid == 0u) {
     moe_tiles[0] = uint4(72u, tot4 + tot2 + tot1, 1u, 0u);
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (cnt == 0u) return;
 
-  for (uint r = tid; r < total_routes; r += 128u) {
-    const uint e = tg_selected[r];
-    if (e < 128u) {
-      const uint dst = atomic_fetch_add_explicit(&tg_cursor[e], 1u, memory_order_relaxed);
+  // Deterministic per-expert route gather (ascending route order, zero atomics).
+  uint dst = base_off;
+  for (uint r = 0u; r < total_routes; ++r) {
+    if (tg_selected[r] == tid) {
       tg_sorted[dst] = r;
       sorted_routes[dst] = r;
+      ++dst;
     }
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  if (cnt == 0u) return;
   const uint kOff4 = 1u;
   const uint kOff2 = 1u + tot4;
   const uint kOff1 = 1u + tot4 + tot2;

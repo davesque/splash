@@ -819,8 +819,8 @@ kernel void fv51_moe_gu_1r_v4(const device uchar *gu_pay [[buffer(0)]],
   const uint4 m = meta[expert];
   const device uchar *chunk = gu_pay + ulong(m.z) + (ulong(tg.x) * 4ul + ulong(sg)) * ulong(m.x * 576u);
   threadgroup float red[128];
-  red[tid] = trellis_chunk_576<half4>(chunk, m.x, lane, sorted_x_rot + ulong(sidx) * 576ul + ulong(sg) * 144ul,
-                                      exp_cb128k);
+  red[tid] = trellis_chunk_576<float4>(chunk, m.x, lane, sorted_x_rot + ulong(sidx) * 576ul + ulong(sg) * 144ul,
+                                       exp_cb128k);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid < 32u) {
     const uint col = tg.x * 32u + lane;
@@ -847,9 +847,9 @@ kernel void fv51_moe_gu_2r_v4(const device uchar *gu_pay [[buffer(0)]],
   const uint4 m = meta[expert];
   const device uchar *chunk = gu_pay + ulong(m.z) + (ulong(tg.x) * 4ul + ulong(sg)) * ulong(m.x * 576u);
   const ulong sg_off = ulong(sg) * 144ul;
-  const float2 partial = trellis_chunk_576_2r<half4>(chunk, m.x, lane,
-                                                     sorted_x_rot + ulong(s0) * 576ul + sg_off,
-                                                     sorted_x_rot + ulong(s1) * 576ul + sg_off, exp_cb128k);
+  const float2 partial = trellis_chunk_576_2r<float4>(chunk, m.x, lane,
+                                                      sorted_x_rot + ulong(s0) * 576ul + sg_off,
+                                                      sorted_x_rot + ulong(s1) * 576ul + sg_off, exp_cb128k);
   threadgroup float2 red2[4][32];
   red2[sg][lane] = partial;
   threadgroup_barrier(mem_flags::mem_threadgroup);
